@@ -72,6 +72,13 @@ public:
      * stalling on heavily Wi-Fi-congested channels).
      */
     uint8_t discovery_broadcast_retries = 3;
+    /**
+     * @brief When the host has pending data, how long to wait for the next message from the host before giving up and
+     * returning. A host that sends PendingCompleteResponseV1 after its last message ends the wait right away, so this
+     * timeout is only waited out with older hosts, or if that message is lost.
+     * Defaults to 1000 ms.
+     */
+    uint32_t pending_data_idle_timeout_ms = 1000;
   };
 
   Ieee802154NetworkNode(Configuration configuration);

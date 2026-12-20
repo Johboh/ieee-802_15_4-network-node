@@ -352,6 +352,7 @@ bool Ieee802154NetworkNode::requestData(std::optional<uint64_t> &pending_timesta
   uint32_t firmware_credentials_identifier = 0;
   std::optional<FirmwareUpdate> _pending_firmware;
   bool rediscover_requested = false;
+  bool pending_complete = false;
   _ieee802154.receive([&](Ieee802154::Message message) {
     auto decrypted = _gcm_encryption.decrypt(
         message.payload, std::min(static_cast<size_t>(message.payload_size), sizeof(message.payload)));
@@ -459,18 +460,26 @@ bool Ieee802154NetworkNode::requestData(std::optional<uint64_t> &pending_timesta
       break;
     }
 
+    case Ieee802154NetworkShared::MESSAGE_ID_PENDING_COMPLETE_RESPONSE_V1: {
+      ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- Got PendingCompleteResponseV1 (RSSI: %d, LQI: %u)", message.rssi,
+               message.lqi);
+      pending_complete = true;
+      xEventGroupSetBits(event_group, REQUESTED_DATA_MESSAGE_ANY);
+      break;
+    }
+
     default:
       ESP_LOGW(Ieee802154NetworkNodeLog::TAG, " -- Got unhandled message %d", message_id);
       break;
     }
   });
 
-  // Wait until no more messages has been received within a period.
+  // Wait until the host says it is done, or no more messages has been received within a period.
   while (1) {
-    auto bits =
-        xEventGroupWaitBits(event_group, REQUESTED_DATA_MESSAGE_ANY, pdTRUE, pdFALSE, (1000 / portTICK_PERIOD_MS));
+    auto bits = xEventGroupWaitBits(event_group, REQUESTED_DATA_MESSAGE_ANY, pdTRUE, pdFALSE,
+                                    pdMS_TO_TICKS(_configuration.pending_data_idle_timeout_ms));
     auto got_any_message = ((bits & REQUESTED_DATA_MESSAGE_ANY) != 0);
-    if (!got_any_message || rediscover_requested) {
+    if (!got_any_message || rediscover_requested || pending_complete) {
       break;
     }
   }
