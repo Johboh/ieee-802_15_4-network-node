@@ -24,6 +24,11 @@
 
 #if !IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_OVER_IEEE802154
 #include <OtaHelper.h>
+// Firmware updates over WiFi download the firmware with OtaHelper::updateFrom(). The other OTA methods in
+// ConnectionHelper are not used, and can be left out.
+#if defined(CONNECTION_HELPER_OTA_URL) && !CONNECTION_HELPER_OTA_URL
+#error "Firmware updates over WiFi need CONFIG_CONNECTION_HELPER_OTA_URL (menuconfig: ConnectionHelper)."
+#endif
 #endif
 
 namespace Ieee802154NetworkNodeLog {
