@@ -603,7 +603,8 @@ bool Ieee802154NetworkNode::requestData(std::optional<uint64_t> &pending_timesta
 #if IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_OVER_IEEE802154
     case Ieee802154NetworkShared::MESSAGE_ID_PENDING_FIRMWARE_OTA_RESPONSE_V1: {
       if (decrypted.size() < sizeof(Ieee802154NetworkShared::PendingFirmwareOtaResponseV1)) {
-        ESP_LOGW(Ieee802154NetworkNodeLog::TAG, " -- Firmware update over 802.15.4 packet too small: %d bytes", decrypted.size());
+        ESP_LOGW(Ieee802154NetworkNodeLog::TAG, " -- Firmware update over 802.15.4 packet too small: %d bytes",
+                 decrypted.size());
         return;
       }
       ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- Got PendingFirmwareOtaResponseV1 (RSSI: %d, LQI: %u)", message.rssi,
