@@ -76,6 +76,8 @@ When a node asks for pending data, the host can offer it a new firmware. The nod
 
 A node ignores an offer of the other kind, so the host has to know how each node is updated.
 
+Over Wi-Fi, the node only uses `OtaHelper::updateFrom()` from `ConnectionHelper`, so `CONFIG_CONNECTION_HELPER_OTA_URL` must stay enabled. The other `ConnectionHelper` OTA methods can be left out in menuconfig, like in [the example](examples/espidf/sleeping_node/sdkconfig.defaults.esp32c6).
+
 Either way, the node writes the firmware to the next OTA partition and checks its MD5 checksum, then restarts (see `setOnFirmwareUpdated()`). On its first `sendMessage()`, the new firmware is marked as valid, so it is not rolled back. Use a partition table with two OTA partitions, like [the one in the example](examples/espidf/sleeping_node/partitions_with_ota.csv).
 
 Over 802.15.4, the node pulls the firmware from the host a few chunks at a time, and writes them to flash between requests:
