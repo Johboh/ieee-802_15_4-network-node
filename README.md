@@ -62,6 +62,66 @@ dependencies:
 - [Using Arduino IDE/CLI, sleeping node](examples/arduino/sleeping_node/sleeping_node.ino)
 - [Using ESP-IDF framework/PlatformIO, sleeping node](examples/espidf/sleeping_node/main/main.cpp)
 
+### Battery optimization
+A node uses energy for as long as it is awake, and the radio is the largest consumer. Normally a wake-up is short: one message, one ACK, and back to sleep. It gets expensive in three situations, and the library has options for each. All options default to the previous behaviour, so you have to opt in.
+
+#### 1. Use a host that says when it is done
+When the host has pending data for a node, the node listens until the host has nothing more to send. With [ieee-802_15_4-network-host](https://github.com/Johboh/ieee-802_15_4-network-host) 1.1.2 or later, the host says when it has sent its last message, and the node stops listening right away. With older hosts, the node waits `pending_data_idle_timeout_ms` (default 1000 ms) after the last message. Updating the host is the fix; keep the default timeout, as a shorter one can make the node miss messages from a busy host.
+
+#### 2. Give up sooner when the host can't be reached
+This is where most of the battery goes when something is wrong, like the host being powered off. With the default configuration, a message that can't be delivered costs:
+1. A send attempt with up to 30 retries (`data_frame_retries`).
+2. A 1 s pause (`send_retry_delay_ms`), then a second send attempt with up to 30 retries.
+3. Discovery on all 16 channels, with 4 broadcasts per channel and 40 ms of listening after each: over 2.5 s with the radio on.
+
+The node does all of this again on every wake-up for as long as the host is unreachable.
+
+| Option | Default | Suggested | Effect | Trade-off |
+|---|---|---|---|---|
+| `data_frame_retries` | 30 | 8 | Fewer retries per send attempt. | More messages fail on a busy or noisy channel. |
+| `send_retry_delay_ms` | 1000 | 200 | Shorter pause before the second send attempt. The node is awake during the pause. | Short interference may not have passed yet. |
+| `discovery_broadcasts_per_channel` | 4 | 2 | Halves the time discovery takes. | A host that misses a broadcast is found less reliably. |
+| `discovery_try_last_channel_first` | false | true | Scans the channel the host was last on first, and stops there if a host on that channel answers. If the host is still there, discovery takes 40 ms per broadcast instead of a full scan. | The node no longer moves to a better host on another channel. |
+| `discovery_backoff_max_skips` | 0 | 8 | After a failed discovery, skips discovery the next 1, 2, 4, ... times, up to this many. Both send attempts are still made, so a host that comes back on the same channel is reached right away. | A host that moved to another channel, or was replaced, can take up to this many wake-ups to be found. |
+| `skip_discovery_on_cca_busy` | false | true | Skips discovery when sending failed only because the channel was busy, typically from Wi-Fi. The host was never asked, so a scan is unlikely to help. | If the channel stays busy all the time, the node never looks for the host on other channels. |
+
+#### 3. Lower the transmit power
+The default `tx_power` is 20 dBm, the maximum. Nodes close to the host need much less. There are two ways to lower it:
+- **A fixed lower `tx_power`**, if all your nodes are close to the host. Discovery then uses the lower power too.
+- **Adaptive transmit power**, with `adaptive_tx_power`. The node estimates its signal strength at the host from the host's ACKs, and lowers its transmit power towards `target_rssi_at_host`, at most 3 dB per message. It raises the power right away when needed. If sending at a lowered power fails, the message is sent again at full power. Discovery and data requests always use full power.
+
+| `adaptive_tx_power` field | Default | Description |
+|---|---|---|
+| `enabled` | false | Turns adaptive transmit power on. |
+| `min_tx_power` | 0 | Lowest transmit power to use, in dBm. |
+| `target_rssi_at_host` | -65 | Wanted signal strength at the host, in dBm. Lower saves more, but leaves less margin for changes like opened doors or people moving around. |
+| `host_tx_power` | 20 | The host's transmit power in dBm, used to estimate the path loss from its ACKs. Set it to the host's `tx_power`. |
+| `reduced_power_retries` | 3 | Retries at a lowered power before sending at full power instead. |
+
+A message is on air for only a few milliseconds, so this saves less than the options above, but it adds up for nodes that wake up often.
+
+#### Example
+All of the suggestions above:
+```cpp
+Ieee802154NetworkNode _ieee802154_node({
+    .gcm_encryption_key = gcm_encryption_key,
+    .gcm_encryption_secret = gcm_encryption_secret,
+    .firmware_version = 0xabcd,
+    .pan_id = 0x1234,
+    .data_frame_retries = 8,
+    .send_retry_delay_ms = 200,
+    .discovery_broadcasts_per_channel = 2,
+    .discovery_try_last_channel_first = true,
+    .discovery_backoff_max_skips = 8,
+    .skip_discovery_on_cca_busy = true,
+    .adaptive_tx_power = {.enabled = true, .min_tx_power = 0, .target_rssi_at_host = -65},
+});
+```
+
+#### Outside the library
+- Go to deep sleep as soon as `sendMessage()` returns.
+- The discovery backoff and the adaptive transmit power are kept in RTC memory. It survives deep sleep and restarts, but not loss of power, so after power on the node starts at full power with no backoff.
+
 ### Compatibility
 - Currently, ESP32-C6 and ESP32-H2 are the only devices supporting 802.15.4, but more may be supported in the future.
 - Requires at least ESP-IDF 5.1.0.
