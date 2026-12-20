@@ -8,7 +8,7 @@ dependencies:
   johboh/gcmencryption: ">=1.0.0"
   johboh/ieee-802_15_4-network-shared: ">=0.8.0"
   johboh/connectionhelper:
-    version: ">=3.0.17"
+    version: ">=3.1.0"
     rules:
       # Only used for firmware updates over WiFi, see Kconfig, and left out on chips without WiFi. Not linked into the
       # firmware when updating over 802.15.4. Not a Kconfig rule, as the component manager in PlatformIO is too old.
