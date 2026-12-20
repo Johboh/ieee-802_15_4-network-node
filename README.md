@@ -14,7 +14,7 @@ The primary use case for the IEEE 802.15.4 Network is to run a network of batter
 ### Features
 - **Encryption**: Encryption and integrity using GCM (no protection for replay attacks currently).
 - **Generic firmware**: For boards with the same hardware, the same firmware can be used for all of them. No unique ID needs to be programmed into each board/node.
-- **Over The Air (OTA)**: A node can be updated over the air. Nodes report their firmware version upon handshake, and the host can send back Wi-Fi credentials and a URL where the new firmware can be downloaded. The node downloads the firmware, flashes it, and restarts.
+- **Over The Air (OTA)**: A node can be updated over the air. Nodes report their firmware version upon handshake, and the host can offer a new firmware. The node downloads the firmware over Wi-Fi or over 802.15.4, flashes it, and restarts. See [Firmware updates](#firmware-updates).
 - **Remote configuration**: The host can send configuration or other payloads to configure the nodes, such as setting the wakeup period or similar parameters.
 
 ### Package Flow and Challenge Requests
@@ -61,6 +61,44 @@ dependencies:
 ### Examples
 - [Using Arduino IDE/CLI, sleeping node](examples/arduino/sleeping_node/sleeping_node.ino)
 - [Using ESP-IDF framework/PlatformIO, sleeping node](examples/espidf/sleeping_node/main/main.cpp)
+
+### Firmware updates
+When a node asks for pending data, the host can offer it a new firmware. The node downloads it in one of two ways, chosen when building the node in menuconfig, under `IEEE 802.15.4 Network Node` -> `Firmware update`. Only the chosen way is built into the firmware.
+
+| | Over Wi-Fi | Over 802.15.4 |
+|---|---|---|
+| Kconfig option | `CONFIG_IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_WIFI` | `CONFIG_IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_IEEE802154` |
+| Default on | Chips with Wi-Fi, like the ESP32-C6. | Chips without Wi-Fi, like the ESP32-H2. |
+| How | The host sends Wi-Fi credentials and a URL, and the node downloads the firmware over Wi-Fi. | The node downloads the firmware from the host, 70 bytes per frame. |
+| Speed | Fast. | Slower, as 802.15.4 sends at most 250 kbit/s. |
+| Firmware size | Includes the Wi-Fi stack and `ConnectionHelper`. | No Wi-Fi stack. The ESP-IDF example is 340 KB instead of 1.1 MB on an ESP32-C6. |
+| Host | `setPendingFirmwareWifi()` (`setPendingFirmware()` before host 2.0.0) | `setPendingFirmwareIeee802154()`, in [ieee-802_15_4-network-host](https://github.com/Johboh/ieee-802_15_4-network-host) 2.0.0 or later. |
+
+A node ignores an offer of the other kind, so the host has to know how each node is updated.
+
+Either way, the node writes the firmware to the next OTA partition and checks its MD5 checksum, then restarts (see `setOnFirmwareUpdated()`). On its first `sendMessage()`, the new firmware is marked as valid, so it is not rolled back. Use a partition table with two OTA partitions, like [the one in the example](examples/espidf/sleeping_node/partitions_with_ota.csv).
+
+Over 802.15.4, the node pulls the firmware from the host a few chunks at a time, and writes them to flash between requests:
+```mermaid
+sequenceDiagram
+    participant Host
+    participant Node
+
+    Node->>Host: Application Message
+    Host-->>Node: ACK (with pending flag)
+    Node->>Host: Data Request
+    Host->>Node: Firmware offer (size, MD5, version)
+    loop Until the whole firmware is written
+        Node->>Host: Chunk request (offset, count)
+        Host->>Node: Chunks, or "not available yet, ask again later"
+        Note right of Node: Writes the chunks to flash
+    end
+    Node->>Host: Result
+    Note right of Node: Restarts with the new firmware
+```
+A node that already runs the offered firmware version skips the update. If the update fails, the node reports why, and the host offers it again on a later wake-up.
+
+On Arduino there is no Kconfig, and firmware is always updated over Wi-Fi.
 
 ### Battery optimization
 A node uses energy for as long as it is awake, and the radio is the largest consumer. Normally a wake-up is short: one message, one ACK, and back to sleep. It gets expensive in three situations, and the library has options for each. All options default to the previous behaviour, so you have to opt in.
