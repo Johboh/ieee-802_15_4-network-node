@@ -28,6 +28,14 @@ RTC_NOINIT_ATTR uint32_t _Ieee802154NetworkNode_discovery_backoff_is_set;
 RTC_NOINIT_ATTR uint8_t _Ieee802154NetworkNode_discovery_failures;   // Failed discoveries in a row.
 RTC_NOINIT_ATTR uint8_t _Ieee802154NetworkNode_discovery_skips_left; // Discoveries to skip before trying again.
 
+// Adaptive transmit power, kept during sleep and esp_restart(). See Configuration::adaptive_tx_power.
+#define TX_POWER_IS_SET 0x2b8f51d3
+RTC_NOINIT_ATTR uint32_t _Ieee802154NetworkNode_tx_power_is_set;
+RTC_NOINIT_ATTR int8_t _Ieee802154NetworkNode_tx_power;
+
+// Lower the adaptive transmit power at most this much per message, in dB.
+#define ADAPTIVE_TX_POWER_MAX_STEP_DOWN 3
+
 #define REQUESTED_DATA_MESSAGE_ANY BIT0
 
 Ieee802154NetworkNode::Ieee802154NetworkNode(Configuration configuration)
@@ -53,6 +61,10 @@ Ieee802154NetworkNode::Ieee802154NetworkNode(Configuration configuration)
     _Ieee802154NetworkNode_discovery_failures = 0;
     _Ieee802154NetworkNode_discovery_skips_left = 0;
     _Ieee802154NetworkNode_discovery_backoff_is_set = DISCOVERY_BACKOFF_IS_SET;
+  }
+  if (_Ieee802154NetworkNode_tx_power_is_set != TX_POWER_IS_SET) {
+    _Ieee802154NetworkNode_tx_power = configuration.tx_power;
+    _Ieee802154NetworkNode_tx_power_is_set = TX_POWER_IS_SET;
   }
 }
 
@@ -216,6 +228,67 @@ Ieee802154NetworkNode::SendMessageResult Ieee802154NetworkNode::sendMessage(cons
 }
 
 Ieee802154::TransmitResult Ieee802154NetworkNode::sendApplicationMessage(const uint8_t *message, uint8_t message_size) {
+  if (!_configuration.adaptive_tx_power.enabled) {
+    return transmitApplicationMessage(message, message_size, _configuration.data_frame_retries);
+  }
+
+  auto is_success = [](const Ieee802154::TransmitResult &result) {
+    return result == Ieee802154::TransmitResult::Success || result == Ieee802154::TransmitResult::SuccessWithPending;
+  };
+
+  // First try at the lowered power that worked last time, with few retries.
+  auto tx_power = adaptiveTxPower();
+  if (tx_power < _configuration.tx_power) {
+    _ieee802154.setTxPower(tx_power);
+    auto tx_result =
+        transmitApplicationMessage(message, message_size, _configuration.adaptive_tx_power.reduced_power_retries);
+    if (is_success(tx_result)) {
+      adaptTxPower(tx_power, tx_result.ack_rssi);
+      return tx_result;
+    }
+    ESP_LOGW(Ieee802154NetworkNodeLog::TAG, "Sending at %d dBm failed (attempts: %u), sending at %d dBm", tx_power,
+             tx_result.attempts, _configuration.tx_power);
+  }
+
+  // Then at full power, kept until a message gets through.
+  setAdaptiveTxPower(_configuration.tx_power);
+  auto tx_result = transmitApplicationMessage(message, message_size, _configuration.data_frame_retries);
+  if (is_success(tx_result)) {
+    adaptTxPower(_configuration.tx_power, tx_result.ack_rssi);
+  }
+  return tx_result;
+}
+
+int8_t Ieee802154NetworkNode::adaptiveTxPower() const {
+  int8_t max_tx_power = _configuration.tx_power;
+  int8_t min_tx_power = std::min(_configuration.adaptive_tx_power.min_tx_power, max_tx_power);
+  return std::clamp(_Ieee802154NetworkNode_tx_power, min_tx_power, max_tx_power);
+}
+
+void Ieee802154NetworkNode::setAdaptiveTxPower(int8_t tx_power) {
+  _Ieee802154NetworkNode_tx_power = tx_power;
+  _ieee802154.setTxPower(tx_power);
+}
+
+void Ieee802154NetworkNode::adaptTxPower(int8_t tx_power, int8_t ack_rssi) {
+  const auto &adaptive = _configuration.adaptive_tx_power;
+  int max_tx_power = _configuration.tx_power;
+  int min_tx_power = std::min<int>(adaptive.min_tx_power, max_tx_power);
+
+  // Assume the same path loss in both directions, and find the power that gives the wanted signal strength at the host.
+  int path_loss = adaptive.host_tx_power - ack_rssi;
+  int wanted = adaptive.target_rssi_at_host + path_loss;
+  int next = wanted >= tx_power ? wanted : std::max(wanted, tx_power - ADAPTIVE_TX_POWER_MAX_STEP_DOWN);
+  next = std::clamp(next, min_tx_power, max_tx_power);
+
+  // Only stored for the next message. The power in use now worked, so keep it for the rest of this one.
+  _Ieee802154NetworkNode_tx_power = next;
+  ESP_LOGI(Ieee802154NetworkNodeLog::TAG, "Sent at %d dBm with ACK RSSI %d dBm, next message at %d dBm", tx_power,
+           ack_rssi, next);
+}
+
+Ieee802154::TransmitResult Ieee802154NetworkNode::transmitApplicationMessage(const uint8_t *message,
+                                                                             uint8_t message_size, uint8_t retries) {
   auto wire_message_size = sizeof(Ieee802154NetworkShared::MessageV1) + message_size;
   std::unique_ptr<uint8_t[]> buffer(new (std::nothrow) uint8_t[wire_message_size]);
   if (!buffer) {
@@ -232,11 +305,16 @@ Ieee802154::TransmitResult Ieee802154NetworkNode::sendApplicationMessage(const u
 
   auto encrypted = _gcm_encryption.encrypt(wire_message, wire_message_size);
 
-  return _ieee802154.transmit(_host_address, encrypted.data(), encrypted.size(), _configuration.data_frame_retries);
+  return _ieee802154.transmit(_host_address, encrypted.data(), encrypted.size(), retries);
 }
 
 bool Ieee802154NetworkNode::performDiscovery() {
   ESP_LOGI(Ieee802154NetworkNodeLog::TAG, "In device discovery");
+
+  // Discover at full power, so hosts further away are found too.
+  if (_configuration.adaptive_tx_power.enabled) {
+    setAdaptiveTxPower(_configuration.tx_power);
+  }
 
   Ieee802154NetworkShared::DiscoveryRequestV1 discovery_request;
   std::vector<DiscoveredHost> discovered_hosts;
@@ -407,6 +485,11 @@ void Ieee802154NetworkNode::resetDiscoveryBackoff() {
 bool Ieee802154NetworkNode::requestData(std::optional<uint64_t> &pending_timestamp,
                                         std::optional<std::vector<uint8_t>> &pending_payload) {
   ESP_LOGI(Ieee802154NetworkNodeLog::TAG, "Requesting data");
+
+  // Pending data is rare but can be important, like a firmware update. Ask for it at full power.
+  if (_configuration.adaptive_tx_power.enabled) {
+    _ieee802154.setTxPower(_configuration.tx_power);
+  }
 
   auto result = _ieee802154.dataRequest(_host_address, _configuration.data_request_retries);
   EventGroupHandle_t event_group = xEventGroupCreate();

@@ -31,6 +31,44 @@ public:
     uint64_t timestamp; // unix timestamp in seconds, UTC.
   };
 
+  /**
+   * Lower the transmit power when the host is close, to save battery. The signal strength at the host is estimated from
+   * the ACK the host sends back, assuming the same path loss in both directions. The transmit power is lowered at most
+   * 3 dB per message, and raised right away when needed. If sending at a lowered power fails, the message is sent again
+   * at full power (Configuration::tx_power), which is then used until the next successful message. Discovery and
+   * requests for pending data are always done at full power. The power is kept in RTC memory over deep sleep, and
+   * starts at full power on power on.
+   */
+  struct AdaptiveTxPower {
+    /**
+     * @brief Enable adaptive transmit power.
+     * Defaults to false (always send at Configuration::tx_power).
+     */
+    bool enabled = false;
+    /**
+     * @brief Lowest transmit power to use, in dBm. The ESP32-C6 supports -15 to 20 dBm.
+     * Defaults to 0 dBm.
+     */
+    int8_t min_tx_power = 0;
+    /**
+     * @brief Wanted signal strength at the host, in dBm. Lower saves more battery but leaves less margin for changes in
+     * the surroundings, like opened doors or people moving around.
+     * Defaults to -65 dBm.
+     */
+    int8_t target_rssi_at_host = -65;
+    /**
+     * @brief Transmit power of the host, in dBm, to estimate the path loss from the signal strength of its ACKs. Should
+     * match the tx_power of the host.
+     * Defaults to 20 dBm.
+     */
+    int8_t host_tx_power = 20;
+    /**
+     * @brief How many times to retry sending at lowered power before sending at full power instead.
+     * Defaults to 3.
+     */
+    uint8_t reduced_power_retries = 3;
+  };
+
   struct Configuration {
     /**
      * Encyption key used for the GCM packet encryption. Must be exact 16 bytes long. \0 does not count.
@@ -110,6 +148,11 @@ public:
      * Defaults to false.
      */
     bool skip_discovery_on_cca_busy = false;
+    /**
+     * @brief Lower the transmit power when the host is close. See AdaptiveTxPower.
+     * Defaults to disabled.
+     */
+    AdaptiveTxPower adaptive_tx_power = {};
   };
 
   Ieee802154NetworkNode(Configuration configuration);
@@ -237,6 +280,10 @@ private:
   void initializeNvs();
   void teardown();
   Ieee802154::TransmitResult sendApplicationMessage(const uint8_t *message, uint8_t message_size);
+  Ieee802154::TransmitResult transmitApplicationMessage(const uint8_t *message, uint8_t message_size, uint8_t retries);
+  int8_t adaptiveTxPower() const;
+  void setAdaptiveTxPower(int8_t tx_power);
+  void adaptTxPower(int8_t tx_power, int8_t ack_rssi);
   bool performDiscovery();
   bool skipDiscoveryForBackoff();
   void onDiscoveryFailed();
