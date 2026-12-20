@@ -79,6 +79,37 @@ public:
      * Defaults to 1000 ms.
      */
     uint32_t pending_data_idle_timeout_ms = 1000;
+    /**
+     * @brief How long to wait before sending the message a second time, after the first attempt failed.
+     * Defaults to 1000 ms.
+     */
+    uint32_t send_retry_delay_ms = 1000;
+    /**
+     * @brief How many discovery broadcasts to send on each channel during discovery. At least 1.
+     * Defaults to 4.
+     */
+    uint8_t discovery_broadcasts_per_channel = 4;
+    /**
+     * @brief During discovery, first scan the channel the host was last known to be on, and stop there if a host on
+     * that channel answers. All channels are scanned only if none does. Saves most of the discovery time when the host
+     * was only unreachable for a while, but the node will then not move to a better host on another channel.
+     * Defaults to false (always scan all channels).
+     */
+    bool discovery_try_last_channel_first = false;
+    /**
+     * @brief After a failed discovery, skip discovery the next 1, 2, 4, ... times it would be done, up to this many
+     * times, so a node whose host is down does not scan all channels every time it wakes up. Sending a message still
+     * fails while discovery is skipped. Kept in RTC memory over deep sleep, and reset on the first successful send or
+     * discovery.
+     * Defaults to 0 (never skip).
+     */
+    uint8_t discovery_backoff_max_skips = 0;
+    /**
+     * @brief Skip discovery when sending failed only because the channel was busy (CCA), so no attempt ever got to
+     * wait for an ACK from the host. The host was not asked, so scanning all channels is unlikely to help.
+     * Defaults to false.
+     */
+    bool skip_discovery_on_cca_busy = false;
   };
 
   Ieee802154NetworkNode(Configuration configuration);
@@ -207,6 +238,9 @@ private:
   void teardown();
   Ieee802154::TransmitResult sendApplicationMessage(const uint8_t *message, uint8_t message_size);
   bool performDiscovery();
+  bool skipDiscoveryForBackoff();
+  void onDiscoveryFailed();
+  void resetDiscoveryBackoff();
   bool requestData(std::optional<uint64_t> &pending_timestamp, std::optional<std::vector<uint8_t>> &pending_payload);
   bool performFirmwareUpdateViaWifi(FirmwareUpdate &firmware_update);
 

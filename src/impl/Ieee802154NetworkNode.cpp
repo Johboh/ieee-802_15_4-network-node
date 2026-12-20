@@ -22,6 +22,12 @@
 RTC_NOINIT_ATTR uint8_t _Ieee802154NetworkNode_next_sequence_number;
 RTC_NOINIT_ATTR uint32_t _Ieee802154NetworkNode_next_sequence_number_is_set;
 
+// Discovery backoff, kept during sleep and esp_restart(). See Configuration::discovery_backoff_max_skips.
+#define DISCOVERY_BACKOFF_IS_SET 0x6c1e94b7
+RTC_NOINIT_ATTR uint32_t _Ieee802154NetworkNode_discovery_backoff_is_set;
+RTC_NOINIT_ATTR uint8_t _Ieee802154NetworkNode_discovery_failures;   // Failed discoveries in a row.
+RTC_NOINIT_ATTR uint8_t _Ieee802154NetworkNode_discovery_skips_left; // Discoveries to skip before trying again.
+
 #define REQUESTED_DATA_MESSAGE_ANY BIT0
 
 Ieee802154NetworkNode::Ieee802154NetworkNode(Configuration configuration)
@@ -43,6 +49,11 @@ Ieee802154NetworkNode::Ieee802154NetworkNode(Configuration configuration)
   esp_log_level_set(WiFiHelperLog::TAG, ESP_LOG_ERROR);
   _Ieee802154NetworkNode_next_sequence_number = _ieee802154.nextSequenceNumber();
   _Ieee802154NetworkNode_next_sequence_number_is_set = SEQUENCE_NUMBER_IS_SET;
+  if (_Ieee802154NetworkNode_discovery_backoff_is_set != DISCOVERY_BACKOFF_IS_SET) {
+    _Ieee802154NetworkNode_discovery_failures = 0;
+    _Ieee802154NetworkNode_discovery_skips_left = 0;
+    _Ieee802154NetworkNode_discovery_backoff_is_set = DISCOVERY_BACKOFF_IS_SET;
+  }
 }
 
 Ieee802154NetworkNode::SendMessageResult Ieee802154NetworkNode::sendMessage(const std::vector<uint8_t> &message) {
@@ -90,6 +101,10 @@ Ieee802154NetworkNode::SendMessageResult Ieee802154NetworkNode::sendMessage(cons
 
   // If we failed to load from NVS, go directly to disovery.
   if (!read_ok) {
+    if (skipDiscoveryForBackoff()) {
+      teardown();
+      return SendMessageResult::Failure;
+    }
     auto r = performDiscovery();
     if (!r) {
       ESP_LOGW(Ieee802154NetworkNodeLog::TAG, "Device discovery failed");
@@ -104,9 +119,11 @@ Ieee802154NetworkNode::SendMessageResult Ieee802154NetworkNode::sendMessage(cons
   // Try sending application message once.
   ESP_LOGI(Ieee802154NetworkNodeLog::TAG, "First attempt of sending message...");
   auto tx_result = sendApplicationMessage(message, message_size);
+  auto first_tx_result = tx_result;
   if (tx_result == Ieee802154::TransmitResult::Success || tx_result == Ieee802154::TransmitResult::SuccessWithPending) {
     ESP_LOGI(Ieee802154NetworkNodeLog::TAG, "First attempt of sending message OK (attempts: %u, ACK RSSI: %d, LQI: %u)",
              tx_result.attempts, tx_result.ack_rssi, tx_result.ack_lqi);
+    resetDiscoveryBackoff();
     bool req_ok = true;
     if (tx_result == Ieee802154::TransmitResult::SuccessWithPending) {
       req_ok = requestData(pending_timestamp, pending_payload);
@@ -122,7 +139,7 @@ Ieee802154NetworkNode::SendMessageResult Ieee802154NetworkNode::sendMessage(cons
     ESP_LOGW(Ieee802154NetworkNodeLog::TAG,
              "First attempt of sending message failed (attempts: %u, errors: %u, last_error: %d)", tx_result.attempts,
              tx_result.errors, tx_result.last_error);
-    vTaskDelay(1000 / portTICK_PERIOD_MS);
+    vTaskDelay(pdMS_TO_TICKS(_configuration.send_retry_delay_ms));
     ESP_LOGI(Ieee802154NetworkNodeLog::TAG, "Second attempt of sending message...");
     tx_result = sendApplicationMessage(message, message_size);
   }
@@ -131,6 +148,7 @@ Ieee802154NetworkNode::SendMessageResult Ieee802154NetworkNode::sendMessage(cons
     ESP_LOGI(Ieee802154NetworkNodeLog::TAG,
              "Second attempt of sending message OK (attempts: %u, ACK RSSI: %d, LQI: %u)", tx_result.attempts,
              tx_result.ack_rssi, tx_result.ack_lqi);
+    resetDiscoveryBackoff();
     bool req_ok = true;
     if (tx_result == Ieee802154::TransmitResult::SuccessWithPending) {
       req_ok = requestData(pending_timestamp, pending_payload);
@@ -145,6 +163,20 @@ Ieee802154NetworkNode::SendMessageResult Ieee802154NetworkNode::sendMessage(cons
     ESP_LOGW(Ieee802154NetworkNodeLog::TAG,
              "Second attempt of sending message failed (attempts: %u, errors: %u, last_error: %d)", tx_result.attempts,
              tx_result.errors, tx_result.last_error);
+
+    // If no attempt got as far as waiting for an ACK, the host was never asked. Scanning all channels then most likely
+    // fails the same way.
+    bool only_channel_busy = first_tx_result.no_ack == 0 && tx_result.no_ack == 0 &&
+                             (first_tx_result.cca_busy > 0 || tx_result.cca_busy > 0);
+    if (_configuration.skip_discovery_on_cca_busy && only_channel_busy) {
+      ESP_LOGW(Ieee802154NetworkNodeLog::TAG, "Channel busy, skipping discovery");
+      teardown();
+      return SendMessageResult(SendMessageResult::Failure, tx_result, pending_timestamp, std::move(pending_payload));
+    }
+    if (skipDiscoveryForBackoff()) {
+      teardown();
+      return SendMessageResult(SendMessageResult::Failure, tx_result, pending_timestamp, std::move(pending_payload));
+    }
 
     // Not good. Assume faulty host or channel.
     // Go into discovery mode.
@@ -209,6 +241,7 @@ bool Ieee802154NetworkNode::performDiscovery() {
   Ieee802154NetworkShared::DiscoveryRequestV1 discovery_request;
   std::vector<DiscoveredHost> discovered_hosts;
   std::atomic<uint8_t> current_scan_channel{26};
+  std::atomic<bool> found_on_channel{false};
 
   _ieee802154.receive([&](Ieee802154::Message message) {
     if (message.source_address == deviceMacAddress()) {
@@ -241,6 +274,9 @@ bool Ieee802154NetworkNode::performDiscovery() {
           .on_channel = (response->channel == scanned_channel),
       };
       discovered_hosts.push_back(host);
+      if (host.on_channel) {
+        found_on_channel.store(true, std::memory_order_relaxed);
+      }
       ESP_LOGI(Ieee802154NetworkNodeLog::TAG,
                " -- Got discovery response from 0x%llx on channel %d (scanned ch %d) with RSSI %d, LQI %u",
                host.mac_address, host.channel, scanned_channel, host.rssi, host.lqi);
@@ -252,11 +288,11 @@ bool Ieee802154NetworkNode::performDiscovery() {
 
   auto encrypted = _gcm_encryption.encrypt(&discovery_request, sizeof(Ieee802154NetworkShared::DiscoveryRequestV1));
 
-  // Try each channel multiple times to gather all possible hosts.
-  for (uint8_t channel = 26; channel >= 11; --channel) {
+  auto broadcasts_per_channel = std::max(_configuration.discovery_broadcasts_per_channel, (uint8_t)1);
+  auto scan_channel = [&](uint8_t channel) {
     current_scan_channel.store(channel, std::memory_order_relaxed);
     _ieee802154.setChannel(channel);
-    for (uint8_t attempt = 1; attempt <= 4; ++attempt) {
+    for (uint8_t attempt = 1; attempt <= broadcasts_per_channel; ++attempt) {
       ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- Broadcasting discovery on channel %d, attempt %d...", channel,
                attempt);
       auto bcast_result =
@@ -273,14 +309,33 @@ bool Ieee802154NetworkNode::performDiscovery() {
       // to finish responding without colliding with the next broadcast attempt or channel switch.
       vTaskDelay(40 / portTICK_PERIOD_MS);
     }
+  };
+
+  // Optionally try the last known channel first, and stop there if the host answered on that channel.
+  uint8_t first_channel = 0;
+  if (_configuration.discovery_try_last_channel_first && _channel >= 11 && _channel <= 26) {
+    first_channel = _channel;
+    ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- Trying last known channel %d first", first_channel);
+    scan_channel(first_channel);
+  }
+
+  // Try each channel multiple times to gather all possible hosts.
+  if (!found_on_channel.load(std::memory_order_relaxed)) {
+    for (uint8_t channel = 26; channel >= 11; --channel) {
+      if (channel != first_channel) {
+        scan_channel(channel);
+      }
+    }
   }
 
   _ieee802154.receive({}); // Stop receiving.
 
   if (discovered_hosts.empty()) {
     ESP_LOGW(Ieee802154NetworkNodeLog::TAG, " -- Never received any device discovery response");
+    onDiscoveryFailed();
     return false;
   }
+  resetDiscoveryBackoff();
 
   // Returns true if 'b' is better than 'a':
   // 1. Genuine on-channel responses always beat cross-channel bleed responses.
@@ -323,6 +378,32 @@ bool Ieee802154NetworkNode::performDiscovery() {
 
   return true;
 }
+
+bool Ieee802154NetworkNode::skipDiscoveryForBackoff() {
+  if (_Ieee802154NetworkNode_discovery_skips_left == 0) {
+    return false;
+  }
+  _Ieee802154NetworkNode_discovery_skips_left--;
+  ESP_LOGW(Ieee802154NetworkNodeLog::TAG, "Skipping discovery after %u failed discoveries (%u more skips)",
+           _Ieee802154NetworkNode_discovery_failures, _Ieee802154NetworkNode_discovery_skips_left);
+  return true;
+}
+
+void Ieee802154NetworkNode::onDiscoveryFailed() {
+  if (_Ieee802154NetworkNode_discovery_failures < UINT8_MAX) {
+    _Ieee802154NetworkNode_discovery_failures++;
+  }
+  // Skip 1, 2, 4, ... discoveries, up to the configured maximum.
+  uint32_t skips = 1u << std::min(_Ieee802154NetworkNode_discovery_failures - 1, 8);
+  _Ieee802154NetworkNode_discovery_skips_left =
+      std::min(skips, static_cast<uint32_t>(_configuration.discovery_backoff_max_skips));
+}
+
+void Ieee802154NetworkNode::resetDiscoveryBackoff() {
+  _Ieee802154NetworkNode_discovery_failures = 0;
+  _Ieee802154NetworkNode_discovery_skips_left = 0;
+}
+
 bool Ieee802154NetworkNode::requestData(std::optional<uint64_t> &pending_timestamp,
                                         std::optional<std::vector<uint8_t>> &pending_payload) {
   ESP_LOGI(Ieee802154NetworkNodeLog::TAG, "Requesting data");
