@@ -31,6 +31,22 @@ jobs:
           - name: v61_build
             version_number: release-v6.1
             target: esp32c6
+          # No WiFi, so firmware updates over 802.15.4.
+          - name: v53_build_h2
+            version_number: release-v5.3
+            target: esp32h2
+          - name: v54_build_h2
+            version_number: release-v5.4
+            target: esp32h2
+          - name: v55_build_h2
+            version_number: release-v5.5
+            target: esp32h2
+          - name: v60_build_h2
+            version_number: release-v6.0
+            target: esp32h2
+          - name: v61_build_h2
+            version_number: release-v6.1
+            target: esp32h2
         path:
           - name: examples/espidf/sleeping_node
     steps:
