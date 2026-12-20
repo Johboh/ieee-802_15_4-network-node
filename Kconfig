@@ -1,0 +1,26 @@
+menu "IEEE 802.15.4 Network Node"
+
+    choice IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE
+        prompt "Firmware update"
+        default IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_WIFI if SOC_WIFI_SUPPORTED
+        default IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_IEEE802154
+        help
+            How the node downloads a firmware update offered by the host. Only the selected method is built into the
+            firmware, to keep it small.
+
+        config IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_WIFI
+            bool "Over WiFi"
+            depends on SOC_WIFI_SUPPORTED
+            help
+                The host sends WiFi credentials and a URL, and the node downloads the firmware over WiFi. Fast, but
+                needs a chip with WiFi, and adds the WiFi stack to the firmware.
+
+        config IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_IEEE802154
+            bool "Over 802.15.4"
+            help
+                The node downloads the firmware from the host over 802.15.4, in small chunks. Slower than WiFi, but
+                works on chips without WiFi, like the ESP32-H2, and keeps the WiFi stack out of the firmware. Needs a
+                host that supports firmware updates over 802.15.4.
+    endchoice
+
+endmenu

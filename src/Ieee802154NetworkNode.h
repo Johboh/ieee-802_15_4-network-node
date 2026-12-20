@@ -6,12 +6,25 @@
 #include "impl/NvsStorage.h"
 #include <GCMEncryption.h>
 #include <Ieee802154.h>
-#include <OtaHelper.h>
 #include <cstdint>
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <sdkconfig.h>
 #include <vector>
+
+// How the node downloads a firmware update, set in Kconfig (menuconfig: IEEE 802.15.4 Network Node -> Firmware update).
+// Without Kconfig, like on Arduino or as a PlatformIO library, firmware is updated over WiFi. There, define
+// CONFIG_IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_IEEE802154 to update over 802.15.4 instead.
+#if defined(CONFIG_IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_IEEE802154)
+#define IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_OVER_IEEE802154 1
+#else
+#define IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_OVER_IEEE802154 0
+#endif
+
+#if !IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_OVER_IEEE802154
+#include <OtaHelper.h>
+#endif
 
 namespace Ieee802154NetworkNodeLog {
 const char TAG[] = "802.15.4 Node";
@@ -270,12 +283,21 @@ public:
   uint64_t deviceMacAddress() const;
 
 private:
-  struct FirmwareUpdate {
+#if IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_OVER_IEEE802154
+  struct FirmwareUpdateIeee802154 {
+    uint32_t identifier = 0;       // From the host, used in all messages for this firmware update.
+    uint32_t size = 0;             // Size of the firmware, in bytes.
+    char md5[33] = {0};            // MD5 hash of firmware. Includes trailing \0
+    uint32_t firmware_version = 0; // Firmware version of the firmware, or 0 if unknown.
+  };
+#else
+  struct FirmwareUpdateWifi {
     char wifi_ssid[33] = {0};     // WiFi SSID that node should connect to. Includes trailing \0
     char wifi_password[33] = {0}; // WiFi password that the node should connect to. Includes trailing \0
     char url[75] = {0};           // url where to find firmware binary. Includes trailing \0
     char md5[33] = {0};           // MD5 hash of firmware. Includes trailing \0
   };
+#endif
 
   void initializeNvs();
   void teardown();
@@ -289,7 +311,14 @@ private:
   void onDiscoveryFailed();
   void resetDiscoveryBackoff();
   bool requestData(std::optional<uint64_t> &pending_timestamp, std::optional<std::vector<uint8_t>> &pending_payload);
-  bool performFirmwareUpdateViaWifi(FirmwareUpdate &firmware_update);
+  void cancelRollback();
+  void onFirmwareUpdateDone(bool successful);
+#if IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_OVER_IEEE802154
+  uint8_t performFirmwareUpdateViaIeee802154(const FirmwareUpdateIeee802154 &firmware_update);
+  void sendFirmwareUpdateResult(uint32_t identifier, uint8_t result);
+#else
+  bool performFirmwareUpdateViaWifi(FirmwareUpdateWifi &firmware_update);
+#endif
 
   struct DiscoveredHost {
     uint64_t mac_address;
@@ -304,7 +333,9 @@ private:
   static constexpr char NVS_KEY_CHANNEL[] = "channel";
 
 private:
+#if !IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_OVER_IEEE802154
   OtaHelper _ota_helper;
+#endif
   Ieee802154 _ieee802154;
   NvsStorage _nvs_storage;
   Configuration _configuration;

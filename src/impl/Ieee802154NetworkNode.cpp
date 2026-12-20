@@ -3,17 +3,28 @@
 
 #include "Ieee802154NetworkNode.h"
 #include <Ieee802154NetworkShared.h>
-#include <WiFiHelper.h>
 #include <algorithm>
 #include <atomic>
+#include <cinttypes>
 #include <cstring>
+#include <esp_attr.h>
 #include <esp_log.h>
+#include <esp_ota_ops.h>
+#include <esp_random.h>
+#include <esp_system.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <freertos/task.h>
 #include <map>
 #include <nvs_flash.h>
 #include <string>
+#if IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_OVER_IEEE802154
+#include <esp_rom_md5.h>
+#include <memory>
+#include <strings.h>
+#else
+#include <WiFiHelper.h>
+#endif
 
 // Keep track of next sequence number during sleep and esp_restart()
 // Using RTC_NOINIT_ATTR will keep the value during both sleep and esp_restart(), but we cannot initalize it.
@@ -38,12 +49,34 @@ RTC_NOINIT_ATTR int8_t _Ieee802154NetworkNode_tx_power;
 
 #define REQUESTED_DATA_MESSAGE_ANY BIT0
 
+#if IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_OVER_IEEE802154
+// Firmware update over 802.15.4. The node asks for a few chunks at a time, and writes them to flash between requests,
+// when the host is not sending.
+#define FIRMWARE_CHUNK_RECEIVED BIT0
+#define FIRMWARE_CHUNK_REQUEST_DONE BIT1
+namespace {
+// Chunks to ask for in each FirmwareChunkRequestV1.
+constexpr uint8_t FIRMWARE_CHUNKS_PER_REQUEST = 16;
+// How long to wait for the next chunk before asking again from the first missing chunk.
+constexpr uint32_t FIRMWARE_CHUNK_TIMEOUT_MS = 300;
+// Give up after this many requests in a row that got no answer at all.
+constexpr uint8_t FIRMWARE_MAX_UNANSWERED_REQUESTS = 10;
+// Give up if no firmware data was received for this long, like when the host keeps asking to retry later.
+constexpr uint32_t FIRMWARE_MAX_TIME_WITHOUT_PROGRESS_MS = 60000;
+// Longest wait when the host asks to retry later.
+constexpr uint32_t FIRMWARE_MAX_RETRY_AFTER_MS = 5000;
+} // namespace
+#endif
+
 Ieee802154NetworkNode::Ieee802154NetworkNode(Configuration configuration)
-    : _ota_helper({
+    :
+#if !IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_OVER_IEEE802154
+      _ota_helper({
           .web_ota = {.enabled = false},
           .arduino_ota = {.enabled = false},
           .rollback_strategy = OtaHelper::RollbackStrategy::MANUAL,
       }),
+#endif
       _ieee802154(
           {.channel = 0,
            .pan_id = configuration.pan_id,
@@ -53,8 +86,10 @@ Ieee802154NetworkNode::Ieee802154NetworkNode(Configuration configuration)
            .tx_power = configuration.tx_power}),
       _nvs_storage("Ieee802154"), _configuration(configuration),
       _gcm_encryption(configuration.gcm_encryption_key, configuration.gcm_encryption_secret, false) {
+#if !IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_OVER_IEEE802154
   esp_log_level_set(OtaHelperLog::TAG, ESP_LOG_ERROR);
   esp_log_level_set(WiFiHelperLog::TAG, ESP_LOG_ERROR);
+#endif
   _Ieee802154NetworkNode_next_sequence_number = _ieee802154.nextSequenceNumber();
   _Ieee802154NetworkNode_next_sequence_number_is_set = SEQUENCE_NUMBER_IS_SET;
   if (_Ieee802154NetworkNode_discovery_backoff_is_set != DISCOVERY_BACKOFF_IS_SET) {
@@ -87,7 +122,7 @@ Ieee802154NetworkNode::SendMessageResult Ieee802154NetworkNode::sendMessage(cons
 
   if (!_nvs_initialized) {
     initializeNvs();
-    _ota_helper.cancelRollback();
+    cancelRollback();
     _nvs_initialized = true;
   }
 
@@ -511,10 +546,14 @@ bool Ieee802154NetworkNode::requestData(std::optional<uint64_t> &pending_timesta
   // We have data. Wait for it.
   ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- Data available, waiting (attempts: %u, ACK RSSI: %d, LQI: %u)",
            result.attempts, result.ack_rssi, result.ack_lqi);
+#if IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_OVER_IEEE802154
+  std::optional<FirmwareUpdateIeee802154> _pending_firmware;
+#else
   uint32_t firmware_url_identifier = 0;
   uint32_t firmware_checksum_identifier = 0;
   uint32_t firmware_credentials_identifier = 0;
-  std::optional<FirmwareUpdate> _pending_firmware;
+  std::optional<FirmwareUpdateWifi> _pending_firmware;
+#endif
   bool rediscover_requested = false;
   bool pending_complete = false;
   _ieee802154.receive([&](Ieee802154::Message message) {
@@ -561,6 +600,44 @@ bool Ieee802154NetworkNode::requestData(std::optional<uint64_t> &pending_timesta
       break;
     }
 
+#if IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_OVER_IEEE802154
+    case Ieee802154NetworkShared::MESSAGE_ID_PENDING_FIRMWARE_OTA_RESPONSE_V1: {
+      if (decrypted.size() < sizeof(Ieee802154NetworkShared::PendingFirmwareOtaResponseV1)) {
+        ESP_LOGW(Ieee802154NetworkNodeLog::TAG, " -- Firmware update over 802.15.4 packet too small: %d bytes", decrypted.size());
+        return;
+      }
+      ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- Got PendingFirmwareOtaResponseV1 (RSSI: %d, LQI: %u)", message.rssi,
+               message.lqi);
+      Ieee802154NetworkShared::PendingFirmwareOtaResponseV1 *response =
+          reinterpret_cast<Ieee802154NetworkShared::PendingFirmwareOtaResponseV1 *>(decrypted.data());
+      FirmwareUpdateIeee802154 firmware_update;
+      firmware_update.identifier = response->identifier;
+      firmware_update.size = response->size;
+      memcpy(firmware_update.md5, response->md5, sizeof(response->md5));
+      firmware_update.md5[sizeof(response->md5)] = '\0';
+      firmware_update.firmware_version = response->firmware_version;
+      _pending_firmware = firmware_update;
+      xEventGroupSetBits(event_group, REQUESTED_DATA_MESSAGE_ANY);
+      break;
+    }
+
+    case Ieee802154NetworkShared::MESSAGE_ID_PENDING_FIRMWARE_WIFI_CREDENTIALS_RESPONSE_V1:
+    case Ieee802154NetworkShared::MESSAGE_ID_PENDING_FIRMWARE_CHECKSUM_RESPONSE_V1:
+    case Ieee802154NetworkShared::MESSAGE_ID_PENDING_FIRMWARE_URL_RESPONSE_V1: {
+      ESP_LOGW(Ieee802154NetworkNodeLog::TAG,
+               " -- Ignoring firmware update over WiFi (message %d), this node updates firmware over 802.15.4",
+               message_id);
+      xEventGroupSetBits(event_group, REQUESTED_DATA_MESSAGE_ANY);
+      break;
+    }
+#else
+    case Ieee802154NetworkShared::MESSAGE_ID_PENDING_FIRMWARE_OTA_RESPONSE_V1: {
+      ESP_LOGW(Ieee802154NetworkNodeLog::TAG,
+               " -- Ignoring firmware update over 802.15.4, this node updates firmware over WiFi");
+      xEventGroupSetBits(event_group, REQUESTED_DATA_MESSAGE_ANY);
+      break;
+    }
+
     case Ieee802154NetworkShared::MESSAGE_ID_PENDING_FIRMWARE_WIFI_CREDENTIALS_RESPONSE_V1: {
       if (decrypted.size() < sizeof(Ieee802154NetworkShared::PendingFirmwareWifiCredentialsResponseV1)) {
         ESP_LOGW(Ieee802154NetworkNodeLog::TAG, " -- Firmware wifi credentials packet too small: %d bytes",
@@ -572,7 +649,7 @@ bool Ieee802154NetworkNode::requestData(std::optional<uint64_t> &pending_timesta
       Ieee802154NetworkShared::PendingFirmwareWifiCredentialsResponseV1 *response =
           reinterpret_cast<Ieee802154NetworkShared::PendingFirmwareWifiCredentialsResponseV1 *>(decrypted.data());
       if (!_pending_firmware) {
-        FirmwareUpdate empty_firmware_update;
+        FirmwareUpdateWifi empty_firmware_update;
         _pending_firmware = empty_firmware_update;
       }
       memcpy(_pending_firmware->wifi_ssid, response->wifi_ssid, sizeof(response->wifi_ssid));
@@ -594,7 +671,7 @@ bool Ieee802154NetworkNode::requestData(std::optional<uint64_t> &pending_timesta
       Ieee802154NetworkShared::PendingFirmwareChecksumResponseV1 *response =
           reinterpret_cast<Ieee802154NetworkShared::PendingFirmwareChecksumResponseV1 *>(decrypted.data());
       if (!_pending_firmware) {
-        FirmwareUpdate empty_firmware_update;
+        FirmwareUpdateWifi empty_firmware_update;
         _pending_firmware = empty_firmware_update;
       }
       memcpy(_pending_firmware->md5, response->md5, sizeof(response->md5));
@@ -614,7 +691,7 @@ bool Ieee802154NetworkNode::requestData(std::optional<uint64_t> &pending_timesta
       Ieee802154NetworkShared::PendingFirmwareUrlResponseV1 *response =
           reinterpret_cast<Ieee802154NetworkShared::PendingFirmwareUrlResponseV1 *>(decrypted.data());
       if (!_pending_firmware) {
-        FirmwareUpdate empty_firmware_update;
+        FirmwareUpdateWifi empty_firmware_update;
         _pending_firmware = empty_firmware_update;
       }
       memcpy(_pending_firmware->url, response->url, sizeof(response->url));
@@ -623,6 +700,7 @@ bool Ieee802154NetworkNode::requestData(std::optional<uint64_t> &pending_timesta
       xEventGroupSetBits(event_group, REQUESTED_DATA_MESSAGE_ANY);
       break;
     }
+#endif
 
     case Ieee802154NetworkShared::MESSAGE_ID_PENDING_COMPLETE_RESPONSE_V1: {
       ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- Got PendingCompleteResponseV1 (RSSI: %d, LQI: %u)", message.rssi,
@@ -659,6 +737,18 @@ bool Ieee802154NetworkNode::requestData(std::optional<uint64_t> &pending_timesta
   }
 
   // If we now have a complete firmware update, lets go and update the firmware.
+#if IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_OVER_IEEE802154
+  if (_pending_firmware) {
+    auto result = performFirmwareUpdateViaIeee802154(*_pending_firmware);
+    if (result != Ieee802154NetworkShared::FIRMWARE_OTA_RESULT_ALREADY_UPDATED) {
+      auto successful = result == Ieee802154NetworkShared::FIRMWARE_OTA_RESULT_SUCCESS;
+      teardown(); // Turn off 802.15.4, like after a firmware update over WiFi.
+      onFirmwareUpdateDone(successful);
+      vEventGroupDelete(event_group);
+      return successful;
+    }
+  }
+#else
   if (_pending_firmware) {
     if (firmware_credentials_identifier != firmware_url_identifier ||
         firmware_credentials_identifier != firmware_checksum_identifier) {
@@ -666,21 +756,8 @@ bool Ieee802154NetworkNode::requestData(std::optional<uint64_t> &pending_timesta
     } else if (strlen(_pending_firmware->wifi_ssid) > 0 && strlen(_pending_firmware->wifi_password) > 0 &&
                strlen(_pending_firmware->url) > 0) {
 
-      bool restart = false;
       auto successful = performFirmwareUpdateViaWifi(*_pending_firmware);
-
-      if (_on_firmware_update_complete) {
-        restart = _on_firmware_update_complete(successful);
-      } else {
-        restart = successful;
-      }
-
-      if (restart) {
-        ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- Restarting...");
-        vTaskDelay(1000 / portTICK_PERIOD_MS);
-        esp_restart();
-      }
-
+      onFirmwareUpdateDone(successful);
       vEventGroupDelete(event_group);
       return successful;
     } else {
@@ -688,12 +765,363 @@ bool Ieee802154NetworkNode::requestData(std::optional<uint64_t> &pending_timesta
                " -- Got firmware update but with missing fields. Unable to perform firmware update.");
     }
   }
+#endif
 
   vEventGroupDelete(event_group);
   return true;
 }
 
-bool Ieee802154NetworkNode::performFirmwareUpdateViaWifi(FirmwareUpdate &firmware_update) {
+void Ieee802154NetworkNode::onFirmwareUpdateDone(bool successful) {
+  bool restart = false;
+  if (_on_firmware_update_complete) {
+    restart = _on_firmware_update_complete(successful);
+  } else {
+    restart = successful;
+  }
+
+  if (restart) {
+    ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- Restarting...");
+    vTaskDelay(1000 / portTICK_PERIOD_MS);
+    esp_restart();
+  }
+}
+
+void Ieee802154NetworkNode::cancelRollback() {
+#if IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_OVER_IEEE802154
+  // Same as OtaHelper::cancelRollback(), used with firmware updates over WiFi.
+  if (esp_ota_check_rollback_is_possible()) {
+    ESP_LOGI(Ieee802154NetworkNodeLog::TAG,
+             "Canceling rollback and accepting the new firmware (if firmware was written)");
+    esp_ota_mark_app_valid_cancel_rollback();
+  }
+#else
+  _ota_helper.cancelRollback();
+#endif
+}
+
+#if IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_OVER_IEEE802154
+uint8_t Ieee802154NetworkNode::performFirmwareUpdateViaIeee802154(const FirmwareUpdateIeee802154 &firmware_update) {
+  ESP_LOGI(Ieee802154NetworkNodeLog::TAG, "Performing firmware update over 802.15.4");
+  ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- Size: %" PRIu32 " bytes", firmware_update.size);
+  ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- MD5 checksum: %s", firmware_update.md5);
+  ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- Firmware version: %" PRIu32, firmware_update.firmware_version);
+
+  using namespace Ieee802154NetworkShared;
+  const uint32_t identifier = firmware_update.identifier;
+  const uint32_t size = firmware_update.size;
+
+  if (firmware_update.firmware_version != 0 && firmware_update.firmware_version == _configuration.firmware_version) {
+    ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- Already running this firmware version, no update needed.");
+    sendFirmwareUpdateResult(identifier, FIRMWARE_OTA_RESULT_ALREADY_UPDATED);
+    return FIRMWARE_OTA_RESULT_ALREADY_UPDATED;
+  }
+
+  if (size == 0 || strlen(firmware_update.md5) != sizeof(PendingFirmwareOtaResponseV1::md5)) {
+    ESP_LOGW(Ieee802154NetworkNodeLog::TAG, " -- Invalid size or MD5 checksum. Firmware update aborted.");
+    sendFirmwareUpdateResult(identifier, FIRMWARE_OTA_RESULT_INVALID);
+    return FIRMWARE_OTA_RESULT_INVALID;
+  }
+
+  const esp_partition_t *partition = esp_ota_get_next_update_partition(nullptr);
+  if (partition == nullptr || size > partition->size) {
+    ESP_LOGW(Ieee802154NetworkNodeLog::TAG,
+             " -- No OTA partition with room for the firmware. Firmware update aborted.");
+    sendFirmwareUpdateResult(identifier, FIRMWARE_OTA_RESULT_FLASH_ERROR);
+    return FIRMWARE_OTA_RESULT_FLASH_ERROR;
+  }
+
+  // Chunks for the current request, filled in by the receive callback. Shared with the callback, as it may still run
+  // for a moment after receiving has been stopped.
+  struct Chunks {
+    ~Chunks() {
+      if (event_group != nullptr) {
+        vEventGroupDelete(event_group);
+      }
+    }
+    EventGroupHandle_t event_group = nullptr;
+    std::mutex mutex;
+    uint32_t offset = 0;                              // Offset of the first chunk asked for.
+    uint8_t count = 0;                                // Number of chunks asked for, or 0 when not taking chunks.
+    uint8_t received = 0;                             // Number of chunks received.
+    uint8_t sizes[FIRMWARE_CHUNKS_PER_REQUEST] = {0}; // Size of each chunk, or 0 if not received.
+    uint8_t data[FIRMWARE_CHUNKS_PER_REQUEST * FIRMWARE_CHUNK_MAX_DATA_SIZE] = {0};
+    bool unavailable = false; // Host sent FirmwareChunkUnavailableResponseV1.
+    uint8_t unavailable_reason = 0;
+    uint16_t retry_after_ms = 0;
+  };
+  std::shared_ptr<Chunks> chunks(new (std::nothrow) Chunks());
+  if (!chunks || (chunks->event_group = xEventGroupCreate()) == nullptr) {
+    ESP_LOGE(Ieee802154NetworkNodeLog::TAG, " -- Out of memory. Firmware update aborted.");
+    sendFirmwareUpdateResult(identifier, FIRMWARE_OTA_RESULT_FLASH_ERROR);
+    return FIRMWARE_OTA_RESULT_FLASH_ERROR;
+  }
+
+  ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- Erasing partition %s", partition->label);
+  esp_ota_handle_t ota_handle = 0;
+  auto err = esp_ota_begin(partition, size, &ota_handle);
+  if (err != ESP_OK) {
+    ESP_LOGW(Ieee802154NetworkNodeLog::TAG, " -- Failed to start writing firmware: %s", esp_err_to_name(err));
+    sendFirmwareUpdateResult(identifier, FIRMWARE_OTA_RESULT_FLASH_ERROR);
+    return FIRMWARE_OTA_RESULT_FLASH_ERROR;
+  }
+
+  _ieee802154.receive([this, chunks, identifier, size](Ieee802154::Message message) {
+    if (message.source_address != _host_address) {
+      return;
+    }
+    auto decrypted = _gcm_encryption.decrypt(
+        message.payload, std::min(static_cast<size_t>(message.payload_size), sizeof(message.payload)));
+    if (decrypted.empty()) {
+      return;
+    }
+    uint8_t message_id = decrypted.data()[0];
+    switch (message_id) {
+    case MESSAGE_ID_FIRMWARE_CHUNK_RESPONSE_V1: {
+      if (decrypted.size() <= sizeof(FirmwareChunkResponseV1)) {
+        ESP_LOGW(Ieee802154NetworkNodeLog::TAG, " -- Firmware chunk packet too small: %d bytes", decrypted.size());
+        return;
+      }
+      FirmwareChunkResponseV1 *response = reinterpret_cast<FirmwareChunkResponseV1 *>(decrypted.data());
+      uint32_t chunk_offset = response->offset;
+      size_t chunk_size = decrypted.size() - sizeof(FirmwareChunkResponseV1);
+      if (response->identifier != identifier || chunk_offset >= size ||
+          chunk_size != std::min<size_t>(FIRMWARE_CHUNK_MAX_DATA_SIZE, size - chunk_offset)) {
+        return;
+      }
+
+      bool all_received = false;
+      {
+        std::scoped_lock lock(chunks->mutex);
+        if (chunks->count == 0 || chunk_offset < chunks->offset ||
+            (chunk_offset - chunks->offset) % FIRMWARE_CHUNK_MAX_DATA_SIZE != 0) {
+          return; // Not for the current request.
+        }
+        uint32_t index = (chunk_offset - chunks->offset) / FIRMWARE_CHUNK_MAX_DATA_SIZE;
+        if (index >= chunks->count) {
+          return;
+        }
+        if (chunks->sizes[index] == 0) {
+          memcpy(&chunks->data[chunk_offset - chunks->offset], response->data, chunk_size);
+          chunks->sizes[index] = chunk_size;
+          chunks->received++;
+        }
+        all_received = chunks->received == chunks->count;
+      }
+      xEventGroupSetBits(chunks->event_group, all_received ? FIRMWARE_CHUNK_REQUEST_DONE : FIRMWARE_CHUNK_RECEIVED);
+      break;
+    }
+
+    case MESSAGE_ID_FIRMWARE_CHUNK_UNAVAILABLE_RESPONSE_V1: {
+      if (decrypted.size() < sizeof(FirmwareChunkUnavailableResponseV1)) {
+        ESP_LOGW(Ieee802154NetworkNodeLog::TAG, " -- Firmware chunk unavailable packet too small: %d bytes",
+                 decrypted.size());
+        return;
+      }
+      FirmwareChunkUnavailableResponseV1 *response =
+          reinterpret_cast<FirmwareChunkUnavailableResponseV1 *>(decrypted.data());
+      if (response->identifier != identifier) {
+        return;
+      }
+      {
+        std::scoped_lock lock(chunks->mutex);
+        if (chunks->count == 0) {
+          return;
+        }
+        chunks->unavailable = true;
+        chunks->unavailable_reason = response->reason;
+        chunks->retry_after_ms = response->retry_after_ms;
+      }
+      xEventGroupSetBits(chunks->event_group, FIRMWARE_CHUNK_REQUEST_DONE);
+      break;
+    }
+
+    default:
+      ESP_LOGW(Ieee802154NetworkNodeLog::TAG, " -- Got unhandled message %d during firmware update", message_id);
+      break;
+    }
+  });
+
+  ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- Downloading firmware");
+  uint8_t result = FIRMWARE_OTA_RESULT_SUCCESS;
+  md5_context_t md5_context;
+  esp_rom_md5_init(&md5_context);
+  uint32_t offset = 0; // Firmware written so far.
+  uint32_t requests = 0;
+  uint8_t unanswered_requests = 0;
+  uint32_t next_progress_log = size / 10;
+  TickType_t started_at = xTaskGetTickCount();
+  TickType_t last_progress_at = started_at;
+
+  while (offset < size) {
+    if (xTaskGetTickCount() - last_progress_at > pdMS_TO_TICKS(FIRMWARE_MAX_TIME_WITHOUT_PROGRESS_MS)) {
+      ESP_LOGW(Ieee802154NetworkNodeLog::TAG, " -- No firmware data for %" PRIu32 " ms. Firmware update aborted.",
+               FIRMWARE_MAX_TIME_WITHOUT_PROGRESS_MS);
+      result = FIRMWARE_OTA_RESULT_TIMEOUT;
+      break;
+    }
+
+    uint32_t chunks_left = (size - offset + FIRMWARE_CHUNK_MAX_DATA_SIZE - 1) / FIRMWARE_CHUNK_MAX_DATA_SIZE;
+    uint8_t count = std::min<uint32_t>(FIRMWARE_CHUNKS_PER_REQUEST, chunks_left);
+    {
+      std::scoped_lock lock(chunks->mutex);
+      chunks->offset = offset;
+      chunks->count = count;
+      chunks->received = 0;
+      memset(chunks->sizes, 0, sizeof(chunks->sizes));
+      chunks->unavailable = false;
+    }
+    xEventGroupClearBits(chunks->event_group, FIRMWARE_CHUNK_RECEIVED | FIRMWARE_CHUNK_REQUEST_DONE);
+
+    FirmwareChunkRequestV1 chunk_request = {
+        .identifier = identifier,
+        .offset = offset,
+        .count = count,
+    };
+    auto encrypted = _gcm_encryption.encrypt(&chunk_request, sizeof(chunk_request));
+    Ieee802154::TransmitResult tx_result;
+    if (!encrypted.empty()) {
+      tx_result =
+          _ieee802154.transmit(_host_address, encrypted.data(), encrypted.size(), _configuration.data_frame_retries);
+    }
+    requests++;
+
+    if (tx_result) {
+      // Wait until all chunks asked for are received, the host says it does not have them, or no chunk was received
+      // for a while.
+      while (true) {
+        auto bits = xEventGroupWaitBits(chunks->event_group, FIRMWARE_CHUNK_RECEIVED | FIRMWARE_CHUNK_REQUEST_DONE,
+                                        pdTRUE, pdFALSE, pdMS_TO_TICKS(FIRMWARE_CHUNK_TIMEOUT_MS));
+        if ((bits & FIRMWARE_CHUNK_REQUEST_DONE) != 0 || (bits & FIRMWARE_CHUNK_RECEIVED) == 0) {
+          break;
+        }
+      }
+    } else {
+      ESP_LOGW(Ieee802154NetworkNodeLog::TAG,
+               " -- Failed to send chunk request (attempts: %u, errors: %u, last_error: %d)", tx_result.attempts,
+               tx_result.errors, tx_result.last_error);
+    }
+
+    // Stop taking chunks for this request, so they can be written to flash without holding the lock. Chunks after a
+    // missing one are dropped, and asked for again.
+    uint32_t received_size = 0;
+    uint8_t received = 0;
+    bool unavailable = false;
+    uint8_t unavailable_reason = 0;
+    uint16_t retry_after_ms = 0;
+    {
+      std::scoped_lock lock(chunks->mutex);
+      for (uint8_t i = 0; i < chunks->count && chunks->sizes[i] != 0; ++i) {
+        received_size += chunks->sizes[i];
+      }
+      received = chunks->received;
+      unavailable = chunks->unavailable;
+      unavailable_reason = chunks->unavailable_reason;
+      retry_after_ms = chunks->retry_after_ms;
+      chunks->count = 0;
+    }
+
+    if (received_size > 0) {
+      err = esp_ota_write(ota_handle, chunks->data, received_size);
+      if (err != ESP_OK) {
+        ESP_LOGW(Ieee802154NetworkNodeLog::TAG, " -- Failed to write firmware: %s", esp_err_to_name(err));
+        result = FIRMWARE_OTA_RESULT_FLASH_ERROR;
+        break;
+      }
+      esp_rom_md5_update(&md5_context, chunks->data, received_size);
+      offset += received_size;
+      unanswered_requests = 0;
+      last_progress_at = xTaskGetTickCount();
+      if (offset >= next_progress_log) {
+        ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- Downloaded %" PRIu32 " of %" PRIu32 " bytes (%" PRIu32 "%%)",
+                 offset, size, static_cast<uint32_t>(static_cast<uint64_t>(offset) * 100 / size));
+        next_progress_log = offset + size / 10;
+      }
+    }
+
+    if (unavailable) {
+      if (unavailable_reason == FIRMWARE_CHUNK_UNAVAILABLE_ABORT) {
+        ESP_LOGW(Ieee802154NetworkNodeLog::TAG, " -- Host aborted the firmware update.");
+        result = FIRMWARE_OTA_RESULT_ABORTED;
+        break;
+      }
+      // Ask again later.
+      vTaskDelay(pdMS_TO_TICKS(std::min<uint32_t>(retry_after_ms, FIRMWARE_MAX_RETRY_AFTER_MS)));
+    } else if (received == 0) {
+      if (++unanswered_requests >= FIRMWARE_MAX_UNANSWERED_REQUESTS) {
+        ESP_LOGW(Ieee802154NetworkNodeLog::TAG, " -- No answer from host. Firmware update aborted.");
+        result = FIRMWARE_OTA_RESULT_TIMEOUT;
+        break;
+      }
+    }
+  }
+
+  _ieee802154.receive({}); // Stop receiving.
+
+  if (result == FIRMWARE_OTA_RESULT_SUCCESS) {
+    uint8_t digest[16];
+    esp_rom_md5_final(digest, &md5_context);
+    char md5[33];
+    for (size_t i = 0; i < sizeof(digest); ++i) {
+      snprintf(&md5[i * 2], 3, "%02x", digest[i]);
+    }
+    if (strncasecmp(md5, firmware_update.md5, sizeof(md5) - 1) != 0) {
+      ESP_LOGW(Ieee802154NetworkNodeLog::TAG, " -- MD5 checksum mismatch, got %s. Firmware update aborted.", md5);
+      result = FIRMWARE_OTA_RESULT_INVALID;
+    }
+  }
+
+  if (result == FIRMWARE_OTA_RESULT_SUCCESS) {
+    // Also checks that the firmware is a valid image. Frees the handle even on failure.
+    err = esp_ota_end(ota_handle);
+    if (err != ESP_OK) {
+      ESP_LOGW(Ieee802154NetworkNodeLog::TAG, " -- Firmware not accepted: %s", esp_err_to_name(err));
+      result = err == ESP_ERR_OTA_VALIDATE_FAILED ? FIRMWARE_OTA_RESULT_INVALID : FIRMWARE_OTA_RESULT_FLASH_ERROR;
+    } else if ((err = esp_ota_set_boot_partition(partition)) != ESP_OK) {
+      ESP_LOGW(Ieee802154NetworkNodeLog::TAG, " -- Failed to set boot partition: %s", esp_err_to_name(err));
+      result = FIRMWARE_OTA_RESULT_FLASH_ERROR;
+    }
+  } else {
+    esp_ota_abort(ota_handle);
+  }
+
+  uint32_t elapsed_ms = (xTaskGetTickCount() - started_at) * portTICK_PERIOD_MS;
+  if (result == FIRMWARE_OTA_RESULT_SUCCESS) {
+    ESP_LOGI(Ieee802154NetworkNodeLog::TAG,
+             " -- Firmware update successful (%" PRIu32 " bytes in %" PRIu32 " ms, %" PRIu32 " requests).", size,
+             elapsed_ms, requests);
+  } else {
+    ESP_LOGW(Ieee802154NetworkNodeLog::TAG,
+             " -- Firmware update failed with result %u (%" PRIu32 " of %" PRIu32 " bytes in %" PRIu32 " ms, %" PRIu32
+             " requests).",
+             result, offset, size, elapsed_ms, requests);
+  }
+  sendFirmwareUpdateResult(identifier, result);
+  return result;
+}
+
+void Ieee802154NetworkNode::sendFirmwareUpdateResult(uint32_t identifier, uint8_t result) {
+  Ieee802154NetworkShared::FirmwareOtaResultV1 message = {
+      .identifier = identifier,
+      .result = result,
+  };
+  auto encrypted = _gcm_encryption.encrypt(&message, sizeof(message));
+  if (encrypted.empty()) {
+    ESP_LOGE(Ieee802154NetworkNodeLog::TAG, " -- Failed to encrypt firmware update result");
+    return;
+  }
+  auto tx_result =
+      _ieee802154.transmit(_host_address, encrypted.data(), encrypted.size(), _configuration.data_frame_retries);
+  if (tx_result) {
+    ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- Sent firmware update result %u (attempts: %u)", result,
+             tx_result.attempts);
+  } else {
+    ESP_LOGW(Ieee802154NetworkNodeLog::TAG,
+             " -- Failed to send firmware update result %u (attempts: %u, errors: %u, last_error: %d)", result,
+             tx_result.attempts, tx_result.errors, tx_result.last_error);
+  }
+}
+#else
+bool Ieee802154NetworkNode::performFirmwareUpdateViaWifi(FirmwareUpdateWifi &firmware_update) {
   ESP_LOGI(Ieee802154NetworkNodeLog::TAG, "Performing firmware update");
   ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- SSID: %s", firmware_update.wifi_ssid);
   ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- Password (length): %d", strlen(firmware_update.wifi_password));
@@ -728,6 +1156,7 @@ bool Ieee802154NetworkNode::performFirmwareUpdateViaWifi(FirmwareUpdate &firmwar
   ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- Firmware update successful.");
   return true;
 }
+#endif
 
 uint64_t Ieee802154NetworkNode::deviceMacAddress() const { return _ieee802154.deviceMacAddress(); }
 
