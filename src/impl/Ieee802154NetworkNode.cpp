@@ -122,7 +122,6 @@ Ieee802154NetworkNode::SendMessageResult Ieee802154NetworkNode::sendMessage(cons
 
   if (!_nvs_initialized) {
     initializeNvs();
-    cancelRollback();
     _nvs_initialized = true;
   }
 
@@ -171,6 +170,7 @@ Ieee802154NetworkNode::SendMessageResult Ieee802154NetworkNode::sendMessage(cons
     ESP_LOGI(Ieee802154NetworkNodeLog::TAG, "First attempt of sending message OK (attempts: %u, ACK RSSI: %d, LQI: %u)",
              tx_result.attempts, tx_result.ack_rssi, tx_result.ack_lqi);
     resetDiscoveryBackoff();
+    acceptFirmware();
     bool req_ok = true;
     if (tx_result == Ieee802154::TransmitResult::SuccessWithPending) {
       req_ok = requestData(pending_timestamp, pending_payload);
@@ -196,6 +196,7 @@ Ieee802154NetworkNode::SendMessageResult Ieee802154NetworkNode::sendMessage(cons
              "Second attempt of sending message OK (attempts: %u, ACK RSSI: %d, LQI: %u)", tx_result.attempts,
              tx_result.ack_rssi, tx_result.ack_lqi);
     resetDiscoveryBackoff();
+    acceptFirmware();
     bool req_ok = true;
     if (tx_result == Ieee802154::TransmitResult::SuccessWithPending) {
       req_ok = requestData(pending_timestamp, pending_payload);
@@ -244,6 +245,7 @@ Ieee802154NetworkNode::SendMessageResult Ieee802154NetworkNode::sendMessage(cons
   if (success) {
     ESP_LOGI(Ieee802154NetworkNodeLog::TAG, "Third attempt of sending message OK (attempts: %u, ACK RSSI: %d, LQI: %u)",
              tx_result.attempts, tx_result.ack_rssi, tx_result.ack_lqi);
+    acceptFirmware();
   } else {
     ESP_LOGW(Ieee802154NetworkNodeLog::TAG,
              "Third attempt of sending message failed (attempts: %u, errors: %u, last_error: %d)", tx_result.attempts,
@@ -785,6 +787,17 @@ void Ieee802154NetworkNode::onFirmwareUpdateDone(bool successful) {
     vTaskDelay(1000 / portTICK_PERIOD_MS);
     esp_restart();
   }
+}
+
+void Ieee802154NetworkNode::acceptFirmware() {
+  // The host acknowledged a message, so this firmware can reach the host and be updated again. Before this, the
+  // bootloader rolls back a new firmware on reset (if CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE is set). Done before
+  // requestData(), as a new firmware update can't be written while this one is not accepted.
+  if (_firmware_accepted) {
+    return;
+  }
+  _firmware_accepted = true;
+  cancelRollback();
 }
 
 void Ieee802154NetworkNode::cancelRollback() {

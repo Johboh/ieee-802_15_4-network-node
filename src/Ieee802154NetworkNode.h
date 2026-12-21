@@ -316,6 +316,7 @@ private:
   void onDiscoveryFailed();
   void resetDiscoveryBackoff();
   bool requestData(std::optional<uint64_t> &pending_timestamp, std::optional<std::vector<uint8_t>> &pending_payload);
+  void acceptFirmware();
   void cancelRollback();
   void onFirmwareUpdateDone(bool successful);
 #if IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_OVER_IEEE802154
@@ -351,5 +352,6 @@ private:
   uint8_t _channel = 0;
   std::mutex _send_mutex;
   bool _nvs_initialized = false;
+  bool _firmware_accepted = false;
   OnFirmwareUpdateComplete _on_firmware_update_complete;
 };
