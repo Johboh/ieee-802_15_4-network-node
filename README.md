@@ -45,7 +45,7 @@ In your existing `idf_component.yml` or in a new `idf_component.yml` in your `sr
 ```
 dependencies:
   johboh/ieee-802_15_4-network-node:
-    version: ">=2.0.1"
+    version: ">=2.1.0"
 ```
 
 #### Arduino IDE:
@@ -56,7 +56,7 @@ In your existing `idf_component.yml` or in a new `idf_component.yml` in your `ma
 ```
 dependencies:
   johboh/ieee-802_15_4-network-node:
-    version: ">=2.0.1"
+    version: ">=2.1.0"
 ```
 
 ### Examples
