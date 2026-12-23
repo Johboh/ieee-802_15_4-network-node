@@ -8,9 +8,13 @@
 #include <cinttypes>
 #include <cstring>
 #include <esp_attr.h>
+#include <esp_chip_info.h>
+#include <esp_flash.h>
+#include <esp_idf_version.h>
 #include <esp_log.h>
 #include <esp_ota_ops.h>
 #include <esp_random.h>
+#include <esp_rom_crc.h>
 #include <esp_system.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
@@ -18,6 +22,9 @@
 #include <map>
 #include <nvs_flash.h>
 #include <string>
+#if CONFIG_SPIRAM
+#include <esp_psram.h>
+#endif
 #if IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_OVER_IEEE802154
 #include <esp_rom_md5.h>
 #include <memory>
@@ -43,6 +50,12 @@ RTC_NOINIT_ATTR uint8_t _Ieee802154NetworkNode_discovery_skips_left; // Discover
 #define TX_POWER_IS_SET 0x2b8f51d3
 RTC_NOINIT_ATTR uint32_t _Ieee802154NetworkNode_tx_power_is_set;
 RTC_NOINIT_ATTR int8_t _Ieee802154NetworkNode_tx_power;
+
+// Hash of the device information last acknowledged by the host, kept during sleep and esp_restart(), so it doesn't
+// have to be read from NVS on every wake. See sendDeviceInfoIfChanged().
+#define DEVICE_INFO_HASH_IS_SET 0x5d2a7e19
+RTC_NOINIT_ATTR uint32_t _Ieee802154NetworkNode_device_info_hash_is_set;
+RTC_NOINIT_ATTR uint32_t _Ieee802154NetworkNode_device_info_hash;
 
 // Lower the adaptive transmit power at most this much per message, in dB.
 #define ADAPTIVE_TX_POWER_MAX_STEP_DOWN 3
@@ -119,44 +132,10 @@ Ieee802154NetworkNode::SendMessageResult Ieee802154NetworkNode::sendMessage(cons
   }
 
   std::scoped_lock lock(_send_mutex);
+  _firmware_update_done = false;
 
-  if (!_nvs_initialized) {
-    initializeNvs();
-    _nvs_initialized = true;
-  }
-
-  bool initialize_nvs = false;
-  if (!_ieee802154.initialize(initialize_nvs)) {
-    ESP_LOGE(Ieee802154NetworkNodeLog::TAG, "Failed to initialize 802.15.4 radio");
+  if (!prepareToSend()) {
     return SendMessageResult::Failure;
-  }
-
-  // Read channel and host address from NVS.
-  uint8_t channel = 0;
-  bool read_ok = _nvs_storage.readFromNVS(NVS_KEY_CHANNEL, channel);
-  if (read_ok) {
-    _channel = channel;
-    _ieee802154.setChannel(_channel);
-    read_ok = _nvs_storage.readFromNVS(NVS_KEY_HOST, _host_address);
-  }
-  if (read_ok) {
-    ESP_LOGI(Ieee802154NetworkNodeLog::TAG, "Read channel %d and host 0x%llx from NVS", channel, _host_address);
-  } else {
-    ESP_LOGW(Ieee802154NetworkNodeLog::TAG, "Failed to read channel and host from NVS");
-  }
-
-  // If we failed to load from NVS, go directly to disovery.
-  if (!read_ok) {
-    if (skipDiscoveryForBackoff()) {
-      teardown();
-      return SendMessageResult::Failure;
-    }
-    auto r = performDiscovery();
-    if (!r) {
-      ESP_LOGW(Ieee802154NetworkNodeLog::TAG, "Device discovery failed");
-      teardown();
-      return SendMessageResult::Failure;
-    }
   }
 
   std::optional<uint64_t> pending_timestamp;
@@ -177,6 +156,9 @@ Ieee802154NetworkNode::SendMessageResult Ieee802154NetworkNode::sendMessage(cons
       if (!req_ok) {
         ESP_LOGW(Ieee802154NetworkNodeLog::TAG, "Data request failed");
       }
+    }
+    if (req_ok) {
+      sendDeviceInfoIfChanged();
     }
     teardown();
     return SendMessageResult(req_ok ? SendMessageResult::Success : SendMessageResult::Failure, tx_result,
@@ -203,6 +185,9 @@ Ieee802154NetworkNode::SendMessageResult Ieee802154NetworkNode::sendMessage(cons
       if (!req_ok) {
         ESP_LOGW(Ieee802154NetworkNodeLog::TAG, "Data request failed");
       }
+    }
+    if (req_ok) {
+      sendDeviceInfoIfChanged();
     }
     teardown();
     return SendMessageResult(req_ok ? SendMessageResult::Success : SendMessageResult::Failure, tx_result,
@@ -257,11 +242,56 @@ Ieee802154NetworkNode::SendMessageResult Ieee802154NetworkNode::sendMessage(cons
       success = false;
     }
   }
+  if (success) {
+    sendDeviceInfoIfChanged();
+  }
 
   ESP_LOGI(Ieee802154NetworkNodeLog::TAG, "End of sendMessage: %d", success);
   teardown();
   return SendMessageResult(success ? SendMessageResult::Success : SendMessageResult::Failure, tx_result,
                            pending_timestamp, std::move(pending_payload));
+}
+
+bool Ieee802154NetworkNode::prepareToSend() {
+  if (!_nvs_initialized) {
+    initializeNvs();
+    _nvs_initialized = true;
+  }
+
+  bool initialize_nvs = false;
+  if (!_ieee802154.initialize(initialize_nvs)) {
+    ESP_LOGE(Ieee802154NetworkNodeLog::TAG, "Failed to initialize 802.15.4 radio");
+    return false;
+  }
+
+  // Read channel and host address from NVS.
+  uint8_t channel = 0;
+  bool read_ok = _nvs_storage.readFromNVS(NVS_KEY_CHANNEL, channel);
+  if (read_ok) {
+    _channel = channel;
+    _ieee802154.setChannel(_channel);
+    read_ok = _nvs_storage.readFromNVS(NVS_KEY_HOST, _host_address);
+  }
+  if (read_ok) {
+    ESP_LOGI(Ieee802154NetworkNodeLog::TAG, "Read channel %d and host 0x%llx from NVS", channel, _host_address);
+  } else {
+    ESP_LOGW(Ieee802154NetworkNodeLog::TAG, "Failed to read channel and host from NVS");
+  }
+
+  // If we failed to load from NVS, go directly to disovery.
+  if (!read_ok) {
+    if (skipDiscoveryForBackoff()) {
+      teardown();
+      return false;
+    }
+    auto r = performDiscovery();
+    if (!r) {
+      ESP_LOGW(Ieee802154NetworkNodeLog::TAG, "Device discovery failed");
+      teardown();
+      return false;
+    }
+  }
+  return true;
 }
 
 Ieee802154::TransmitResult Ieee802154NetworkNode::sendApplicationMessage(const uint8_t *message, uint8_t message_size) {
@@ -486,6 +516,8 @@ bool Ieee802154NetworkNode::performDiscovery() {
   _nvs_storage.writeToNVS(NVS_KEY_CHANNEL, _channel);
   _host_address = best_host_it->second.mac_address;
   _nvs_storage.writeToNVS(NVS_KEY_HOST, best_host_it->second.mac_address);
+  // Makes sendMessage() send the device information to the host found, on this wake or a later one.
+  forgetSentDeviceInfo();
 
   ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- Best host found: 0x%llx on channel %d with RSSI %d, LQI %u",
            best_host_it->second.mac_address, best_host_it->second.channel, best_host_it->second.rssi,
@@ -705,6 +737,15 @@ bool Ieee802154NetworkNode::requestData(std::optional<uint64_t> &pending_timesta
     }
 #endif
 
+    case Ieee802154NetworkShared::MESSAGE_ID_SEND_DEVICE_INFO_RESPONSE_V1: {
+      ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- Got SendDeviceInfoResponseV1 (RSSI: %d, LQI: %u)", message.rssi,
+               message.lqi);
+      // Sent at the end of sendMessage(), or on the next wake if that fails.
+      forgetSentDeviceInfo();
+      xEventGroupSetBits(event_group, REQUESTED_DATA_MESSAGE_ANY);
+      break;
+    }
+
     case Ieee802154NetworkShared::MESSAGE_ID_PENDING_COMPLETE_RESPONSE_V1: {
       ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- Got PendingCompleteResponseV1 (RSSI: %d, LQI: %u)", message.rssi,
                message.lqi);
@@ -775,6 +816,7 @@ bool Ieee802154NetworkNode::requestData(std::optional<uint64_t> &pending_timesta
 }
 
 void Ieee802154NetworkNode::onFirmwareUpdateDone(bool successful) {
+  _firmware_update_done = true;
   bool restart = false;
   if (_on_firmware_update_complete) {
     restart = _on_firmware_update_complete(successful);
@@ -1171,6 +1213,172 @@ bool Ieee802154NetworkNode::performFirmwareUpdateViaWifi(FirmwareUpdateWifi &fir
   return true;
 }
 #endif
+
+bool Ieee802154NetworkNode::sendDeviceInfo() {
+  std::scoped_lock lock(_send_mutex);
+  _firmware_update_done = false;
+
+  if (!prepareToSend()) {
+    return false;
+  }
+
+  uint8_t fields[DEVICE_INFO_BUFFER_SIZE];
+  auto size = collectDeviceInfo(fields, sizeof(fields));
+  bool sent = transmitDeviceInfo(fields, size);
+  if (sent) {
+    setSentDeviceInfo(deviceInfoHash(fields, size));
+  }
+  teardown();
+  return sent;
+}
+
+void Ieee802154NetworkNode::sendDeviceInfoIfChanged() {
+  if (!_configuration.send_device_info || _firmware_update_done) {
+    return;
+  }
+
+  uint8_t fields[DEVICE_INFO_BUFFER_SIZE];
+  auto size = collectDeviceInfo(fields, sizeof(fields));
+  auto hash = deviceInfoHash(fields, size);
+  if (_Ieee802154NetworkNode_device_info_hash_is_set == DEVICE_INFO_HASH_IS_SET &&
+      _Ieee802154NetworkNode_device_info_hash == hash) {
+    return; // The host has it.
+  }
+  // Not in RTC memory, like after power on, or changed. Reading NVS takes about 0.3 ms, so only done then.
+  uint32_t sent_hash = 0;
+  if (_nvs_storage.readFromNVS(NVS_KEY_DEVICE_INFO, sent_hash) && sent_hash == hash) {
+    _Ieee802154NetworkNode_device_info_hash = hash;
+    _Ieee802154NetworkNode_device_info_hash_is_set = DEVICE_INFO_HASH_IS_SET;
+    return; // The host has it.
+  }
+
+  if (transmitDeviceInfo(fields, size)) {
+    setSentDeviceInfo(hash);
+  }
+}
+
+void Ieee802154NetworkNode::setSentDeviceInfo(uint32_t hash) {
+  _nvs_storage.writeToNVS(NVS_KEY_DEVICE_INFO, hash);
+  _Ieee802154NetworkNode_device_info_hash = hash;
+  _Ieee802154NetworkNode_device_info_hash_is_set = DEVICE_INFO_HASH_IS_SET;
+}
+
+void Ieee802154NetworkNode::forgetSentDeviceInfo() {
+  _Ieee802154NetworkNode_device_info_hash_is_set = 0;
+  _nvs_storage.eraseKey(NVS_KEY_DEVICE_INFO);
+}
+
+size_t Ieee802154NetworkNode::collectDeviceInfo(uint8_t *buffer, size_t capacity) {
+  using namespace Ieee802154NetworkShared;
+  DeviceInfoWriter writer(buffer, capacity);
+
+  esp_chip_info_t chip_info;
+  esp_chip_info(&chip_info);
+  writer.addUint(DEVICE_INFO_TAG_CHIP_MODEL, chip_info.model);
+  writer.addUint(DEVICE_INFO_TAG_CHIP_REVISION, chip_info.revision);
+
+  // The size of the flash chip, or if that can't be read, the size in the firmware image header.
+  uint32_t flash_size = 0;
+  if (esp_flash_get_physical_size(nullptr, &flash_size) == ESP_OK ||
+      esp_flash_get_size(nullptr, &flash_size) == ESP_OK) {
+    writer.addUint(DEVICE_INFO_TAG_FLASH_SIZE, flash_size);
+  }
+
+#if CONFIG_SPIRAM
+  size_t psram_size = esp_psram_get_size();
+  if (psram_size > 0) {
+    writer.addUint(DEVICE_INFO_TAG_PSRAM_SIZE, psram_size);
+  }
+#endif
+
+  const esp_partition_t *partition = esp_ota_get_next_update_partition(nullptr);
+  if (partition != nullptr) {
+    writer.addUint(DEVICE_INFO_TAG_MAX_FIRMWARE_SIZE, partition->size);
+  }
+
+#if IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_OVER_IEEE802154
+  writer.addUint(DEVICE_INFO_TAG_FIRMWARE_UPDATE, DEVICE_INFO_FIRMWARE_UPDATE_IEEE802154);
+#else
+  writer.addUint(DEVICE_INFO_TAG_FIRMWARE_UPDATE, DEVICE_INFO_FIRMWARE_UPDATE_WIFI);
+#endif
+
+  uint32_t flags = 0;
+#if CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+  flags |= DEVICE_INFO_FLAG_ROLLBACK;
+#endif
+  writer.addUint(DEVICE_INFO_TAG_FLAGS, flags);
+
+  writer.addVersion(DEVICE_INFO_TAG_IDF_VERSION, ESP_IDF_VERSION_MAJOR, ESP_IDF_VERSION_MINOR, ESP_IDF_VERSION_PATCH);
+  writer.addVersion(DEVICE_INFO_TAG_LIBRARY_VERSION, VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH);
+
+  if (_configuration.hardware != nullptr && _configuration.hardware[0] != '\0') {
+    writer.addString(DEVICE_INFO_TAG_HARDWARE, _configuration.hardware);
+  }
+
+  if (_on_device_info) {
+    _on_device_info(writer);
+  }
+
+  return writer.size();
+}
+
+uint32_t Ieee802154NetworkNode::deviceInfoHash(const uint8_t *fields, size_t size) const {
+  // Includes the firmware version, so the device information is sent again after a firmware update. A host that
+  // didn't know the message before the update then gets it too.
+  uint32_t hash = esp_rom_crc32_le(0, reinterpret_cast<const uint8_t *>(&_configuration.firmware_version),
+                                   sizeof(_configuration.firmware_version));
+  return esp_rom_crc32_le(hash, fields, size);
+}
+
+bool Ieee802154NetworkNode::transmitDeviceInfo(const uint8_t *fields, size_t size) {
+  using namespace Ieee802154NetworkShared;
+
+  // Split the fields into parts that fit in one message each, with whole fields in each part.
+  struct Part {
+    size_t offset;
+    size_t size;
+  };
+  std::vector<Part> parts;
+  DeviceInfoReader reader(fields, size);
+  DeviceInfoField field;
+  size_t offset = 0;
+  while (reader.next(field)) {
+    size_t field_size = 2 + field.length;
+    if (parts.empty() || parts.back().size + field_size > DEVICE_INFO_MAX_FIELDS_SIZE) {
+      parts.push_back({.offset = offset, .size = 0});
+    }
+    parts.back().size += field_size;
+    offset += field_size;
+  }
+  if (parts.empty() || parts.size() > UINT8_MAX) {
+    return false;
+  }
+
+  uint8_t message[MAX_MESSAGE_SIZE];
+  auto *device_info = reinterpret_cast<DeviceInfoV1 *>(message);
+  for (size_t i = 0; i < parts.size(); ++i) {
+    device_info->id = MESSAGE_ID_DEVICE_INFO_V1;
+    device_info->part = i;
+    device_info->parts = parts.size();
+    memcpy(device_info->fields, &fields[parts[i].offset], parts[i].size);
+    auto encrypted = _gcm_encryption.encrypt(message, sizeof(DeviceInfoV1) + parts[i].size);
+    if (encrypted.empty()) {
+      ESP_LOGE(Ieee802154NetworkNodeLog::TAG, "Failed to encrypt device information");
+      return false;
+    }
+    auto tx_result =
+        _ieee802154.transmit(_host_address, encrypted.data(), encrypted.size(), _configuration.data_frame_retries);
+    if (!tx_result) {
+      ESP_LOGW(Ieee802154NetworkNodeLog::TAG,
+               "Failed to send device information, part %u of %u (attempts: %u, errors: %u, last_error: %d)",
+               (unsigned)(i + 1), (unsigned)parts.size(), tx_result.attempts, tx_result.errors, tx_result.last_error);
+      return false;
+    }
+  }
+  ESP_LOGI(Ieee802154NetworkNodeLog::TAG, "Sent device information (%u bytes in %u messages)", (unsigned)size,
+           (unsigned)parts.size());
+  return true;
+}
 
 uint64_t Ieee802154NetworkNode::deviceMacAddress() const { return _ieee802154.deviceMacAddress(); }
 

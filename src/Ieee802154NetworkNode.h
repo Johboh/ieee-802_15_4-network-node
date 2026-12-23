@@ -6,6 +6,7 @@
 #include "impl/NvsStorage.h"
 #include <GCMEncryption.h>
 #include <Ieee802154.h>
+#include <Ieee802154NetworkShared.h>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -38,6 +39,11 @@ const char TAG[] = "802.15.4 Node";
 class Ieee802154NetworkNode {
 public:
   static constexpr uint16_t DEFAULT_PAN_ID = 0x9191;
+
+  // Version of this library, sent to the host in the device information. Same as in idf_component.yml.
+  static constexpr uint8_t VERSION_MAJOR = 2;
+  static constexpr uint8_t VERSION_MINOR = 0;
+  static constexpr uint8_t VERSION_PATCH = 1;
 
   struct PayloadMessage {
     Ieee802154NetworkNode &host;
@@ -171,6 +177,20 @@ public:
      * Defaults to disabled.
      */
     AdaptiveTxPower adaptive_tx_power = {};
+    /**
+     * @brief Send the device information to the host by itself, at the end of sendMessage(): after host discovery,
+     * after the firmware changed (an update, a rollback or a flash over USB), when the fields of the application
+     * change, and when the host asks for it. Takes one more message to the host each time. When false, the device
+     * information is only sent with sendDeviceInfo(). See sendDeviceInfo().
+     * Defaults to true.
+     */
+    bool send_device_info = true;
+    /**
+     * @brief Hardware the node runs on, like the name of the board. Sent to the host in the device information. At most
+     * 32 bytes, longer is cut.
+     * Defaults to nullptr (not sent).
+     */
+    const char *hardware = nullptr;
   };
 
   Ieee802154NetworkNode(Configuration configuration);
@@ -248,6 +268,30 @@ public:
   }
 
   /**
+   * Send the device information to the host: chip model and revision, flash and PSRAM size, largest firmware the node
+   * can update to, how the node updates its firmware, ESP-IDF and library version, Configuration::hardware, and fields
+   * added with setOnDeviceInfo(). The host gets it in one or more DeviceInfoV1 messages.
+   *
+   * With Configuration::send_device_info, the node also sends it by itself, at the end of sendMessage(), so this is
+   * only needed to send it at other times. Unlike sendMessage(), this does not look for a new host if sending fails.
+   *
+   * @return true if the host acknowledged all messages.
+   */
+  bool sendDeviceInfo();
+
+  /**
+   * Called each time the device information is put together, to add fields of the application with
+   * DeviceInfoWriter, with tags from Ieee802154NetworkShared::DEVICE_INFO_TAG_APPLICATION_FIRST. Should add the same
+   * fields each time unless something has changed, as a change makes the node send the device information again.
+   */
+  typedef std::function<void(Ieee802154NetworkShared::DeviceInfoWriter &writer)> OnDeviceInfo;
+
+  /**
+   * Set the function that adds fields of the application to the device information. See OnDeviceInfo.
+   */
+  void setOnDeviceInfo(OnDeviceInfo on_device_info) { _on_device_info = on_device_info; }
+
+  /**
    * @brief Change the 802.15.4 channel and persist it to NVS.
    *
    * @param channel channel number between 11 and 26.
@@ -305,6 +349,7 @@ private:
 #endif
 
   void initializeNvs();
+  bool prepareToSend();
   void teardown();
   Ieee802154::TransmitResult sendApplicationMessage(const uint8_t *message, uint8_t message_size);
   Ieee802154::TransmitResult transmitApplicationMessage(const uint8_t *message, uint8_t message_size, uint8_t retries);
@@ -319,6 +364,12 @@ private:
   void acceptFirmware();
   void cancelRollback();
   void onFirmwareUpdateDone(bool successful);
+  size_t collectDeviceInfo(uint8_t *buffer, size_t capacity);
+  uint32_t deviceInfoHash(const uint8_t *fields, size_t size) const;
+  bool transmitDeviceInfo(const uint8_t *fields, size_t size);
+  void sendDeviceInfoIfChanged();
+  void setSentDeviceInfo(uint32_t hash);
+  void forgetSentDeviceInfo();
 #if IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_OVER_IEEE802154
   uint8_t performFirmwareUpdateViaIeee802154(const FirmwareUpdateIeee802154 &firmware_update);
   void sendFirmwareUpdateResult(uint32_t identifier, uint8_t result);
@@ -337,6 +388,10 @@ private:
 private:
   static constexpr char NVS_KEY_HOST[] = "host";
   static constexpr char NVS_KEY_CHANNEL[] = "channel";
+  // Hash of the device information last acknowledged by the host. Erased to send it again.
+  static constexpr char NVS_KEY_DEVICE_INFO[] = "device_info";
+  // Room for the device information before it is split into DeviceInfoV1 messages.
+  static constexpr size_t DEVICE_INFO_BUFFER_SIZE = 192;
 
 private:
 #if !IEEE802154_NETWORK_NODE_FIRMWARE_UPDATE_OVER_IEEE802154
@@ -353,5 +408,7 @@ private:
   std::mutex _send_mutex;
   bool _nvs_initialized = false;
   bool _firmware_accepted = false;
+  bool _firmware_update_done = false; // A firmware update was done, and 802.15.4 was turned off for it.
   OnFirmwareUpdateComplete _on_firmware_update_complete;
+  OnDeviceInfo _on_device_info;
 };

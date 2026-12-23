@@ -32,6 +32,7 @@ Ieee802154NetworkNode _ieee802154_node({
     .gcm_encryption_secret = gcm_encryption_secret,
     .firmware_version = 0xabcd, // Get from build version
     .pan_id = 0x1234,
+    .hardware = "ESP32-C6-DevKitC-1", // Sent to the host in the device information.
 });
 
 extern "C" {

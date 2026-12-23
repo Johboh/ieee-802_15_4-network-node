@@ -6,7 +6,7 @@ dependencies:
   idf: ">=5.1.0"
   johboh/ieee-802_15_4: ">=1.0.9"
   johboh/gcmencryption: ">=1.0.0"
-  johboh/ieee-802_15_4-network-shared: ">=0.8.0"
+  johboh/ieee-802_15_4-network-shared: ">=0.9.0"
   johboh/connectionhelper:
     version: ">=3.1.0"
     rules:

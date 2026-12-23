@@ -16,6 +16,7 @@ The primary use case for the IEEE 802.15.4 Network is to run a network of batter
 - **Generic firmware**: For boards with the same hardware, the same firmware can be used for all of them. No unique ID needs to be programmed into each board/node.
 - **Over The Air (OTA)**: A node can be updated over the air. Nodes report their firmware version upon handshake, and the host can offer a new firmware. The node downloads the firmware over Wi-Fi or over 802.15.4, flashes it, and restarts. See [Firmware updates](#firmware-updates).
 - **Remote configuration**: The host can send configuration or other payloads to configure the nodes, such as setting the wakeup period or similar parameters.
+- **Device information**: The node tells the host about itself, like chip, flash size and how it updates its firmware. See [Device information](#device-information).
 
 ### Package Flow and Challenge Requests
 ```mermaid
@@ -102,6 +103,30 @@ A node that already runs the offered firmware version skips the update. If the u
 
 On Arduino there is no Kconfig, and firmware is always updated over Wi-Fi.
 
+### Device information
+After the host has acknowledged a message, the node can tell the host about itself with one more message, `DeviceInfoV1`:
+
+| Field | Example |
+|---|---|
+| Chip model and revision | 13, the `esp_chip_model_t` of the ESP32-C6, and v0.1 |
+| Flash and PSRAM size | 4 MB, no PSRAM |
+| Largest firmware the node can update to | Size of its next OTA partition |
+| How the node updates its firmware | Over Wi-Fi or over 802.15.4, see [Firmware updates](#firmware-updates) |
+| Flags | Rollback, if `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE` is set |
+| ESP-IDF and library version | 5.4.3 and 2.1.0 |
+| Hardware | `Configuration::hardware`, like the name of the board |
+| Fields of the application | Added with `setOnDeviceInfo()`, with tags from `DEVICE_INFO_TAG_APPLICATION_FIRST` |
+
+The node only sends it when the host might not have it, on the first acknowledged message after it found a host with discovery, after its firmware changed (an update, a rollback or a flash over USB), when the application's own fields change, and when the host asks for it. The node keeps a hash of its firmware version and the information the host last acknowledged in NVS and in RTC memory, so the check takes about 0.1 ms per wake-up on an ESP32-C6, and sending takes about 10 ms. To send it at other times, call `sendDeviceInfo()`. To only send it then, set `send_device_info` to false.
+
+```cpp
+_ieee802154_node.setOnDeviceInfo([](Ieee802154NetworkShared::DeviceInfoWriter &writer) {
+  writer.addString(Ieee802154NetworkShared::DEVICE_INFO_TAG_APPLICATION_FIRST, "Sensor rev B");
+});
+```
+
+Hosts before [ieee-802_15_4-network-host](https://github.com/Johboh/ieee-802_15_4-network-host) 2.1.0 ignore the message. Their radio still acknowledges it, so the node takes it as delivered, and sends it again after its next firmware update.
+
 ### Battery optimization
 A node uses energy for as long as it is awake, and the radio is the largest consumer. Normally a wake-up is short: one message, one ACK, and back to sleep. It gets expensive in three situations, and the library has options for each. All options default to the previous behaviour, so you have to opt in.
 
@@ -160,7 +185,7 @@ Ieee802154NetworkNode _ieee802154_node({
 
 #### Outside the library
 - Go to deep sleep as soon as `sendMessage()` returns.
-- The discovery backoff and the adaptive transmit power are kept in RTC memory. It survives deep sleep and restarts, but not loss of power, so after power on the node starts at full power with no backoff.
+- The discovery backoff, the adaptive transmit power and the hash of the device information are kept in RTC memory. It survives deep sleep and restarts, but not loss of power, so after power on the node starts at full power with no backoff, and reads the hash from NVS once.
 
 ### Compatibility
 - Currently, ESP32-C6 and ESP32-H2 are the only devices supporting 802.15.4, but more may be supported in the future.
