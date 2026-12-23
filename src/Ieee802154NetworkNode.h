@@ -43,7 +43,7 @@ public:
   // Version of this library, sent to the host in the device information. Same as in idf_component.yml.
   static constexpr uint8_t VERSION_MAJOR = 2;
   static constexpr uint8_t VERSION_MINOR = 1;
-  static constexpr uint8_t VERSION_PATCH = 0;
+  static constexpr uint8_t VERSION_PATCH = 1;
 
   struct PayloadMessage {
     Ieee802154NetworkNode &host;
