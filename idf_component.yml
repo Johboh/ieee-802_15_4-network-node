@@ -12,4 +12,4 @@ dependencies:
     rules:
       # Only used for firmware updates over WiFi, see Kconfig, and left out on chips without WiFi. Not linked into the
       # firmware when updating over 802.15.4. Not a Kconfig rule, as the component manager in PlatformIO is too old.
-      - if: "target not in [esp32h2, esp32h4]"
+      - if: "target not in [esp32h2, esp32h21, esp32h4]"
