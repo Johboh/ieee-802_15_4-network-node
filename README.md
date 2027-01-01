@@ -127,6 +127,22 @@ _ieee802154_node.setOnDeviceInfo([](Ieee802154NetworkShared::DeviceInfoWriter &w
 
 Hosts before [ieee-802_15_4-network-host](https://github.com/Johboh/ieee-802_15_4-network-host) 2.1.0 ignore the message. Their radio still acknowledges it, so the node takes it as delivered, and sends it again after its next firmware update.
 
+### Preferred host
+Normally, the node uses the best host it finds with discovery. To use a specific one, set `preferred_host`, for example to split the nodes between two hosts, or to test one of them:
+
+```cpp
+Ieee802154NetworkNode _ieee802154_node({
+    .gcm_encryption_key = gcm_encryption_key,
+    .gcm_encryption_secret = gcm_encryption_secret,
+    .firmware_version = 0xabcd,
+    .preferred_host = {{.mac_address = 0x404ccafffe123456, .channel = 15}},
+});
+```
+
+The node then sends to that host right away, without discovery. If the host can't be reached, the node falls back to discovery and keeps using the host it finds. It tries the preferred host first the next time it would look for a host: when the host it found can't be reached, after `forget()`, or when the host asks it to. It doesn't go back to the preferred host by itself while the other one works.
+
+If the preferred host answers the discovery, like when it has moved to another channel, it is used even if another host is better. A node that already has a host changes to the preferred one when `preferred_host` is set or changed.
+
 ### Battery optimization
 A node uses energy for as long as it is awake, and the radio is the largest consumer. Normally a wake-up is short: one message, one ACK, and back to sleep. It gets expensive in three situations, and the library has options for each. All options default to the previous behaviour, so you have to opt in.
 

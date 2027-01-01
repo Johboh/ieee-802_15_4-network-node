@@ -103,6 +103,12 @@ Ieee802154NetworkNode::Ieee802154NetworkNode(Configuration configuration)
   esp_log_level_set(OtaHelperLog::TAG, ESP_LOG_ERROR);
   esp_log_level_set(WiFiHelperLog::TAG, ESP_LOG_ERROR);
 #endif
+  if (_configuration.preferred_host &&
+      (_configuration.preferred_host->channel < 11 || _configuration.preferred_host->channel > 26)) {
+    ESP_LOGE(Ieee802154NetworkNodeLog::TAG, "Ignoring preferred host, as its channel %d is invalid",
+             _configuration.preferred_host->channel);
+    _configuration.preferred_host.reset();
+  }
   _Ieee802154NetworkNode_next_sequence_number = _ieee802154.nextSequenceNumber();
   _Ieee802154NetworkNode_next_sequence_number_is_set = SEQUENCE_NUMBER_IS_SET;
   if (_Ieee802154NetworkNode_discovery_backoff_is_set != DISCOVERY_BACKOFF_IS_SET) {
@@ -148,6 +154,7 @@ Ieee802154NetworkNode::SendMessageResult Ieee802154NetworkNode::sendMessage(cons
   if (tx_result == Ieee802154::TransmitResult::Success || tx_result == Ieee802154::TransmitResult::SuccessWithPending) {
     ESP_LOGI(Ieee802154NetworkNodeLog::TAG, "First attempt of sending message OK (attempts: %u, ACK RSSI: %d, LQI: %u)",
              tx_result.attempts, tx_result.ack_rssi, tx_result.ack_lqi);
+    storeHostIfNew();
     resetDiscoveryBackoff();
     acceptFirmware();
     bool req_ok = true;
@@ -177,6 +184,7 @@ Ieee802154NetworkNode::SendMessageResult Ieee802154NetworkNode::sendMessage(cons
     ESP_LOGI(Ieee802154NetworkNodeLog::TAG,
              "Second attempt of sending message OK (attempts: %u, ACK RSSI: %d, LQI: %u)", tx_result.attempts,
              tx_result.ack_rssi, tx_result.ack_lqi);
+    storeHostIfNew();
     resetDiscoveryBackoff();
     acceptFirmware();
     bool req_ok = true;
@@ -212,13 +220,24 @@ Ieee802154NetworkNode::SendMessageResult Ieee802154NetworkNode::sendMessage(cons
     }
 
     // Not good. Assume faulty host or channel.
-    // Go into discovery mode.
-    auto r = performDiscovery();
-    if (!r) {
-      ESP_LOGW(Ieee802154NetworkNodeLog::TAG, "Device discovery failed");
-      teardown();
-      return SendMessageResult(SendMessageResult::Failure, tx_result, pending_timestamp, std::move(pending_payload));
+    // Try the preferred host first, unless that is the one that failed.
+    bool sent = false;
+    if (_configuration.preferred_host && !usesPreferredHost()) {
+      usePreferredHost();
+      tx_result = sendApplicationMessage(message, message_size);
+      sent = tx_result == Ieee802154::TransmitResult::Success ||
+             tx_result == Ieee802154::TransmitResult::SuccessWithPending;
+    }
+    if (sent) {
+      resetDiscoveryBackoff();
     } else {
+      // Go into discovery mode.
+      auto r = performDiscovery();
+      if (!r) {
+        ESP_LOGW(Ieee802154NetworkNodeLog::TAG, "Device discovery failed");
+        teardown();
+        return SendMessageResult(SendMessageResult::Failure, tx_result, pending_timestamp, std::move(pending_payload));
+      }
       // Discovery OK, try sending message.
       ESP_LOGI(Ieee802154NetworkNodeLog::TAG, "Third attempt of sending message (after discovery)...");
       tx_result = sendApplicationMessage(message, message_size);
@@ -230,6 +249,7 @@ Ieee802154NetworkNode::SendMessageResult Ieee802154NetworkNode::sendMessage(cons
   if (success) {
     ESP_LOGI(Ieee802154NetworkNodeLog::TAG, "Third attempt of sending message OK (attempts: %u, ACK RSSI: %d, LQI: %u)",
              tx_result.attempts, tx_result.ack_rssi, tx_result.ack_lqi);
+    storeHostIfNew();
     acceptFirmware();
   } else {
     ESP_LOGW(Ieee802154NetworkNodeLog::TAG,
@@ -265,6 +285,7 @@ bool Ieee802154NetworkNode::prepareToSend() {
   }
 
   // Read channel and host address from NVS.
+  _host_is_new = false;
   uint8_t channel = 0;
   bool read_ok = _nvs_storage.readFromNVS(NVS_KEY_CHANNEL, channel);
   if (read_ok) {
@@ -278,14 +299,24 @@ bool Ieee802154NetworkNode::prepareToSend() {
     ESP_LOGW(Ieee802154NetworkNodeLog::TAG, "Failed to read channel and host from NVS");
   }
 
-  // If we failed to load from NVS, go directly to disovery.
+  // A host found with another preferred host, or without one, is not used.
+  if (read_ok && _configuration.preferred_host) {
+    PreferredHost stored = {};
+    read_ok = _nvs_storage.readFromNVS(NVS_KEY_PREFERRED_HOST, stored) &&
+              stored.mac_address == _configuration.preferred_host->mac_address &&
+              stored.channel == _configuration.preferred_host->channel;
+  }
+
+  // If we failed to load from NVS, go directly to the preferred host or to discovery.
   if (!read_ok) {
-    if (skipDiscoveryForBackoff()) {
+    if (!_configuration.preferred_host && skipDiscoveryForBackoff()) {
       teardown();
       return false;
     }
-    auto r = performDiscovery();
-    if (!r) {
+    if (_configuration.preferred_host) {
+      // If it can't be reached, sendMessage() goes on with discovery.
+      usePreferredHost();
+    } else if (!performDiscovery()) {
       ESP_LOGW(Ieee802154NetworkNodeLog::TAG, "Device discovery failed");
       teardown();
       return false;
@@ -373,6 +404,22 @@ Ieee802154::TransmitResult Ieee802154NetworkNode::transmitApplicationMessage(con
   auto encrypted = _gcm_encryption.encrypt(wire_message, wire_message_size);
 
   return _ieee802154.transmit(_host_address, encrypted.data(), encrypted.size(), retries);
+}
+
+bool Ieee802154NetworkNode::usesPreferredHost() const {
+  return _configuration.preferred_host && _host_address == _configuration.preferred_host->mac_address &&
+         _channel == _configuration.preferred_host->channel;
+}
+
+void Ieee802154NetworkNode::usePreferredHost() {
+  _host_address = _configuration.preferred_host->mac_address;
+  _channel = _configuration.preferred_host->channel;
+  _ieee802154.setChannel(_channel);
+  _host_is_new = true;
+  if (_configuration.adaptive_tx_power.enabled) {
+    setAdaptiveTxPower(_configuration.tx_power); // It can be further away than the last host.
+  }
+  ESP_LOGI(Ieee802154NetworkNodeLog::TAG, "Using preferred host 0x%llx on channel %d", _host_address, _channel);
 }
 
 bool Ieee802154NetworkNode::performDiscovery() {
@@ -511,19 +558,43 @@ bool Ieee802154NetworkNode::performDiscovery() {
     return is_better_host(a.second, b.second);
   });
 
+  // The preferred host is best, if it answered.
+  if (_configuration.preferred_host) {
+    auto preferred_host_it = best_per_host.find(_configuration.preferred_host->mac_address);
+    if (preferred_host_it != best_per_host.end()) {
+      best_host_it = preferred_host_it;
+    }
+  }
+
   _channel = best_host_it->second.channel;
   _ieee802154.setChannel(_channel);
-  _nvs_storage.writeToNVS(NVS_KEY_CHANNEL, _channel);
   _host_address = best_host_it->second.mac_address;
-  _nvs_storage.writeToNVS(NVS_KEY_HOST, best_host_it->second.mac_address);
-  // Makes sendMessage() send the device information to the host found, on this wake or a later one.
-  forgetSentDeviceInfo();
+  storeHost();
 
   ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- Best host found: 0x%llx on channel %d with RSSI %d, LQI %u",
            best_host_it->second.mac_address, best_host_it->second.channel, best_host_it->second.rssi,
            best_host_it->second.lqi);
 
   return true;
+}
+
+void Ieee802154NetworkNode::storeHost() {
+  _nvs_storage.writeToNVS(NVS_KEY_CHANNEL, _channel);
+  _nvs_storage.writeToNVS(NVS_KEY_HOST, _host_address);
+  if (_configuration.preferred_host) {
+    _nvs_storage.writeToNVS(NVS_KEY_PREFERRED_HOST, *_configuration.preferred_host);
+  } else {
+    _nvs_storage.eraseKey(NVS_KEY_PREFERRED_HOST);
+  }
+  _host_is_new = false;
+  // Makes sendMessage() send the device information to the new host, on this wake or a later one.
+  forgetSentDeviceInfo();
+}
+
+void Ieee802154NetworkNode::storeHostIfNew() {
+  if (_host_is_new) {
+    storeHost();
+  }
 }
 
 bool Ieee802154NetworkNode::skipDiscoveryForBackoff() {
@@ -774,8 +845,13 @@ bool Ieee802154NetworkNode::requestData(std::optional<uint64_t> &pending_timesta
   _ieee802154.receive({}); // Stop receiving.
 
   if (rediscover_requested) {
-    ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- Performing discovery after forget host request");
-    bool discovery_ok = performDiscovery();
+    ESP_LOGI(Ieee802154NetworkNodeLog::TAG, " -- Looking for a host after forget host request");
+    bool discovery_ok = true;
+    if (_configuration.preferred_host) {
+      forget(); // The next message starts with the preferred host.
+    } else {
+      discovery_ok = performDiscovery();
+    }
     vEventGroupDelete(event_group);
     return discovery_ok;
   }
@@ -1226,6 +1302,7 @@ bool Ieee802154NetworkNode::sendDeviceInfo() {
   auto size = collectDeviceInfo(fields, sizeof(fields));
   bool sent = transmitDeviceInfo(fields, size);
   if (sent) {
+    storeHostIfNew();
     setSentDeviceInfo(deviceInfoHash(fields, size));
   }
   teardown();

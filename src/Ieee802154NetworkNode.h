@@ -93,6 +93,14 @@ public:
     uint8_t reduced_power_retries = 3;
   };
 
+  /**
+   * A host to use instead of the best one found with discovery. See Configuration::preferred_host.
+   */
+  struct PreferredHost {
+    uint64_t mac_address; // Of the host, like 0x404ccafffe123456. See deviceMacAddress() on the host.
+    uint8_t channel;      // Channel the host is on, between 11 and 26.
+  };
+
   struct Configuration {
     /**
      * Encyption key used for the GCM packet encryption. Must be exact 16 bytes long. \0 does not count.
@@ -191,6 +199,15 @@ public:
      * Defaults to nullptr (not sent).
      */
     const char *hardware = nullptr;
+    /**
+     * @brief Use this host, without discovery. Only if it can't be reached, the node looks for a host with discovery,
+     * and keeps using the host it finds. Each time it would look for a host again, like when that one can't be reached
+     * either, or after forget(), it tries the preferred host first. If the preferred host answers the discovery, like
+     * when it has moved to another channel, it is used even if another host is better.
+     * A node that already has a host changes to the preferred one when this is set or changed.
+     * Defaults to std::nullopt (use the best host found with discovery).
+     */
+    std::optional<PreferredHost> preferred_host = std::nullopt;
   };
 
   Ieee802154NetworkNode(Configuration configuration);
@@ -356,7 +373,11 @@ private:
   int8_t adaptiveTxPower() const;
   void setAdaptiveTxPower(int8_t tx_power);
   void adaptTxPower(int8_t tx_power, int8_t ack_rssi);
+  bool usesPreferredHost() const;
+  void usePreferredHost();
   bool performDiscovery();
+  void storeHost();
+  void storeHostIfNew();
   bool skipDiscoveryForBackoff();
   void onDiscoveryFailed();
   void resetDiscoveryBackoff();
@@ -388,6 +409,8 @@ private:
 private:
   static constexpr char NVS_KEY_HOST[] = "host";
   static constexpr char NVS_KEY_CHANNEL[] = "channel";
+  // The preferred host at the time the host was stored. With another one now, the stored host is not used.
+  static constexpr char NVS_KEY_PREFERRED_HOST[] = "preferred_host";
   // Hash of the device information last acknowledged by the host. Erased to send it again.
   static constexpr char NVS_KEY_DEVICE_INFO[] = "device_info";
   // Room for the device information before it is split into DeviceInfoV1 messages.
@@ -405,6 +428,7 @@ private:
 private:
   uint64_t _host_address = 0;
   uint8_t _channel = 0;
+  bool _host_is_new = false; // The host is not stored, as it has not acknowledged a message yet.
   std::mutex _send_mutex;
   bool _nvs_initialized = false;
   bool _firmware_accepted = false;
